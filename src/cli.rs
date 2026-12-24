@@ -1,15 +1,15 @@
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::adapters::ArchiveSource;
-use crate::adapters::ArchiveWriter;
+use crate::adapters::codec::{GlobExcludeMatcher, UnicodeNfcNormalizer, WindowsFilenameCodec};
 use crate::adapters::fs_source::FsSource;
 use crate::adapters::zip_source::ZipSource;
 use crate::adapters::zip_writer::WinZipWriter;
+use crate::adapters::{AdapterError, ArchiveSource, ArchiveWriter};
 use crate::domain::plan::{ArchivePlan, plan_entries};
 use crate::domain::policy::{PlanMode, Policy, SourceEncoding, SymlinkPolicy, TargetEncoding};
-use crate::domain::ports::DomainServices;
+use crate::domain::ports::{DomainServices, PathNormalizer};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -621,8 +621,20 @@ pub fn run(command: Command, stdout: &mut dyn Write, stderr: &mut dyn Write) -> 
             EXIT_OK
         }
         Command::Pack(opts) => {
-            let source = FsSource::new(opts.inputs);
-            let output = opts.output.unwrap_or_else(|| PathBuf::from("archive.zip"));
+            let output = opts
+                .output
+                .unwrap_or_else(|| default_pack_output(&opts.inputs));
+            if !opts.dry_run && !opts.force && output.exists() {
+                let _ = writeln!(stderr, "error: {}", AdapterError::OutputExists(output));
+                return EXIT_ERROR;
+            }
+            let source = match FsSource::scan(&opts.inputs, Some(&output)) {
+                Ok(source) => source,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    return EXIT_ERROR;
+                }
+            };
             let writer = WinZipWriter::new(output, opts.level, opts.force);
             execute_transform(
                 &source,
@@ -638,7 +650,17 @@ pub fn run(command: Command, stdout: &mut dyn Write, stderr: &mut dyn Write) -> 
             let output = opts
                 .output
                 .unwrap_or_else(|| default_fix_output(&opts.input));
-            let source = ZipSource::new(opts.input);
+            if !opts.dry_run && !opts.force && output.exists() {
+                let _ = writeln!(stderr, "error: {}", AdapterError::OutputExists(output));
+                return EXIT_ERROR;
+            }
+            let source = match ZipSource::open(&opts.input) {
+                Ok(source) => source,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {err}");
+                    return EXIT_ERROR;
+                }
+            };
             let writer = WinZipWriter::new(output, opts.level, opts.force);
             execute_transform(
                 &source,
@@ -651,8 +673,32 @@ pub fn run(command: Command, stdout: &mut dyn Write, stderr: &mut dyn Write) -> 
             )
         }
         Command::Check(opts) => {
-            let source = ZipSource::new(opts.target);
-            execute_check(&source, &opts.policy, opts.json, stdout, stderr)
+            let meta = match std::fs::metadata(&opts.target) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    let _ = writeln!(stderr, "error: {}", AdapterError::Io(err));
+                    return EXIT_ERROR;
+                }
+            };
+            if meta.is_dir() {
+                let source = match FsSource::scan(std::slice::from_ref(&opts.target), None) {
+                    Ok(source) => source,
+                    Err(err) => {
+                        let _ = writeln!(stderr, "error: {err}");
+                        return EXIT_ERROR;
+                    }
+                };
+                execute_check(&source, &opts.policy, opts.json, stdout, stderr)
+            } else {
+                let source = match ZipSource::open(&opts.target) {
+                    Ok(source) => source,
+                    Err(err) => {
+                        let _ = writeln!(stderr, "error: {err}");
+                        return EXIT_ERROR;
+                    }
+                };
+                execute_check(&source, &opts.policy, opts.json, stdout, stderr)
+            }
         }
     }
 }
@@ -666,6 +712,14 @@ fn execute_transform(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    let exclude_matcher = match GlobExcludeMatcher::new(&policy.extra_excludes) {
+        Ok(matcher) => matcher,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return EXIT_ERROR;
+        }
+    };
+
     let raw_entries = match source.read_entries() {
         Ok(entries) => entries,
         Err(err) => {
@@ -674,7 +728,14 @@ fn execute_transform(
         }
     };
 
-    let services = DomainServices::std_default();
+    let normalizer = UnicodeNfcNormalizer;
+    let codec = WindowsFilenameCodec;
+    let services = DomainServices {
+        normalizer: &normalizer,
+        encoder: &codec,
+        decoder: &codec,
+        excludes: Some(&exclude_matcher),
+    };
     let plan = plan_entries(&raw_entries, policy, PlanMode::Transform, &services);
     let report = if json {
         format_plan_json(&plan)
@@ -688,7 +749,7 @@ fn execute_transform(
         return code;
     }
 
-    if let Err(err) = writer.write_plan(&plan) {
+    if let Err(err) = writer.write_plan(&plan, source) {
         let _ = writeln!(stderr, "error: {err}");
         return EXIT_ERROR;
     }
@@ -711,7 +772,14 @@ fn execute_check(
         }
     };
 
-    let services = DomainServices::std_default();
+    let normalizer = UnicodeNfcNormalizer;
+    let codec = WindowsFilenameCodec;
+    let services = DomainServices {
+        normalizer: &normalizer,
+        encoder: &codec,
+        decoder: &codec,
+        excludes: None,
+    };
     let plan = plan_entries(&raw_entries, policy, PlanMode::Check, &services);
     let report = if json {
         format_plan_json(&plan)
@@ -723,10 +791,47 @@ fn execute_check(
     plan.exit_code(policy.strict)
 }
 
-fn default_fix_output(input: &std::path::Path) -> PathBuf {
+fn default_pack_output(inputs: &[PathBuf]) -> PathBuf {
+    if inputs.len() != 1 {
+        return PathBuf::from("archive.zip");
+    }
+
+    let input = &inputs[0];
+    let is_dir = std::fs::metadata(input)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    let raw_name = if is_dir {
+        input
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::fs::canonicalize(input).ok().and_then(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned)
+                })
+            })
+    } else {
+        input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned)
+    };
+
+    let base = raw_name
+        .map(|name| UnicodeNfcNormalizer.normalize(&name))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "archive".to_owned());
+    PathBuf::from(format!("{base}.zip"))
+}
+
+fn default_fix_output(input: &Path) -> PathBuf {
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("archive");
+        .map(|s| UnicodeNfcNormalizer.normalize(s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "archive".to_owned());
     input.with_file_name(format!("{stem}-win.zip"))
 }

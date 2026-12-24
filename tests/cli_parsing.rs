@@ -147,7 +147,7 @@ fn rejects_invalid_cli_arguments() {
 }
 
 #[test]
-fn run_outputs_help_version_and_not_implemented_error() {
+fn run_outputs_help_version_missing_target_and_dry_run_errors() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     assert_eq!(run(Command::Help(None), &mut out, &mut err), EXIT_OK);
@@ -161,9 +161,26 @@ fn run_outputs_help_version_and_not_implemented_error() {
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let cmd = parse_args(["check", "sample.zip"]).unwrap();
+    let cmd = parse_args(["check", "/nonexistent/winz-missing-sample.zip"]).unwrap();
     assert_eq!(run(cmd, &mut out, &mut err), EXIT_ERROR);
-    assert!(String::from_utf8(err).unwrap().contains("not implemented"));
+    assert!(String::from_utf8(err).unwrap().contains("I/O error"));
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let cmd = parse_args(["pack", "Cargo.toml", "--exclude", "[invalid", "--dry-run"]).unwrap();
+    assert_eq!(run(cmd, &mut out, &mut err), EXIT_ERROR);
+    assert!(
+        String::from_utf8(err)
+            .unwrap()
+            .contains("invalid exclude pattern")
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let cmd = parse_args(["pack", "Cargo.toml", "--dry-run", "--json"]).unwrap();
+    assert_eq!(run(cmd, &mut out, &mut err), EXIT_OK);
+    assert!(String::from_utf8(out).unwrap().contains("\"planned\":1"));
+    assert!(err.is_empty());
 }
 
 #[test]

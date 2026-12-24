@@ -36,7 +36,7 @@
    │  FsSource / ZipSource -> Vec<RawEntry>
    ▼
 [Pure Domain: src/domain/]
-   │  plan_entries(&[RawEntry], &Policy, PlanMode, &PathNormalizer, &FilenameEncoder)
+   │  plan_entries(&[RawEntry], &Policy, PlanMode, &DomainServices)
    │   ├─ 1. macOS 메타데이터 판별 (Transform: 제외 / Check: 경고 보고)
    │   ├─ 2. 심볼릭 링크 정책 적용 (기본: SkipWarn)
    │   ├─ 3. 압축 방식·암호화 호환성 검사 (Store/Deflate 외 오류)
@@ -67,13 +67,15 @@ src/
 │   ├── issue.rs         # Severity, IssueCode, Issue
 │   ├── path.rs          # NormalizedPath, Windows 규칙 및 macOS 메타데이터 판별
 │   ├── policy.rs        # Policy, PlanMode, TargetEncoding, SymlinkPolicy, CollisionPolicy, UnencodablePolicy
-│   ├── ports.rs         # PathNormalizer, FilenameEncoder 순수 트레이트
+│   ├── ports.rs         # PathNormalizer, FilenameEncoder, FilenameDecoder, ExcludeMatcher, DomainServices
 │   └── plan.rs          # ArchivePlan, PlannedEntry, SkippedEntry, SkipReason, plan_entries()
 └── adapters/
-    ├── mod.rs           # ArchiveSource, ArchiveWriter 경계 트레이트
-    ├── fs_source.rs     # 로컬 파일시스템 어댑터 (Phase 2 구현 예정)
-    ├── zip_source.rs    # 기존 ZIP 판독 어댑터 (Phase 2 구현 예정)
-    └── zip_writer.rs    # Windows 호환 ZIP 작성기 (Phase 2 구현 예정)
+    ├── mod.rs           # ArchiveSource, ArchiveWriter, EntryMetadata, AdapterError
+    ├── codec.rs         # UnicodeNfcNormalizer, WindowsFilenameCodec, GlobExcludeMatcher
+    ├── zip_format.rs    # ZIP 시그니처, 플래그, MS-DOS 날짜·시간 변환 유틸리티
+    ├── fs_source.rs     # 로컬 파일시스템 탐색 어댑터 (walkdir)
+    ├── zip_source.rs    # 기존 ZIP 판독 및 CRC32 검증 스트리밍 어댑터 (flate2, crc32fast)
+    └── zip_writer.rs    # Windows 호환 ZIP 바이트 수준 작성기 (원자적 임시 파일 교체)
 ```
 
 ### 핵심 도메인 타입
@@ -159,12 +161,11 @@ winz check <TARGET> [OPTIONS]
 ### Phase 1 (현재 골격): `std` 전용 순수 도메인 및 CLI 계약
 - 외부 크레이트 없이 즉시 컴파일·테스트 가능한 상태로 `src/domain/`, `src/adapters/`, `src/cli.rs` 골격과 핵심 규칙(메타데이터 판별, Windows 경로 규칙, 충돌 감지, `plan_entries`, CLI 파서/종료 코드)을 구축합니다.
 
-### Phase 2 (실기능 구현): 검증된 외부 크레이트 연동
-- `unicode-normalization`: 전체 Unicode NFC 정규화 (`PathNormalizer` 구현체 교체)
-- `encoding_rs`: CP949 인코딩·디코딩 (`FilenameEncoder` 구현체 교체)
-- `zip`: 스트리밍 ZIP 읽기/쓰기, GPBF bit 11 및 Extra Field(`0x7075` 제거/재작성) 정밀 제어
-- `walkdir`, `globset`: 로컬 디렉터리 탐색 및 `--exclude` 글롭 매칭
-- `clap`, `serde`, `serde_json`: CLI 자동 완성/도움말 고도화 및 구조화 JSON 직렬화
+### Phase 2 (구현 완료): 실기능 I/O 및 외부 크레이트 연동
+- `unicode-normalization`: 전체 Unicode NFC 정규화 (`UnicodeNfcNormalizer`)
+- `encoding_rs`: CP949(EUC-KR/UHC) 및 UTF-8 인코딩·디코딩 (`WindowsFilenameCodec`)
+- `flate2` + `crc32fast`: 직접 바이트 수준 ZIP 헤더 제어(GPBF bit 11, `0x7075` 제거, ZIP64, Data Descriptor 판독, CRC32 무결성 검증, 원자적 임시 파일 교체)
+- `walkdir`, `globset`: 로컬 디렉터리 탐색(`FsSource`) 및 `--exclude` 글롭 매칭(`GlobExcludeMatcher`)
 
 ### Phase 3 (실환경 검증)
 - 로컬 바이너리 헤더 검증 테스트(GPBF bit 11, 원시 파일명 바이트, `0x7075` 부재, 메타데이터 부재)
