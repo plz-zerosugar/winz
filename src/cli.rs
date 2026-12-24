@@ -9,7 +9,7 @@ use crate::adapters::zip_source::ZipSource;
 use crate::adapters::zip_writer::WinZipWriter;
 use crate::domain::plan::{ArchivePlan, plan_entries};
 use crate::domain::policy::{PlanMode, Policy, SourceEncoding, SymlinkPolicy, TargetEncoding};
-use crate::domain::ports::{IdentityNormalizer, Utf8OnlyEncoder};
+use crate::domain::ports::DomainServices;
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -674,15 +674,8 @@ fn execute_transform(
         }
     };
 
-    let normalizer = IdentityNormalizer;
-    let encoder = Utf8OnlyEncoder;
-    let plan = plan_entries(
-        &raw_entries,
-        policy,
-        PlanMode::Transform,
-        &normalizer,
-        &encoder,
-    );
+    let services = DomainServices::std_default();
+    let plan = plan_entries(&raw_entries, policy, PlanMode::Transform, &services);
     let report = if json {
         format_plan_json(&plan)
     } else {
@@ -718,9 +711,8 @@ fn execute_check(
         }
     };
 
-    let normalizer = IdentityNormalizer;
-    let encoder = Utf8OnlyEncoder;
-    let plan = plan_entries(&raw_entries, policy, PlanMode::Check, &normalizer, &encoder);
+    let services = DomainServices::std_default();
+    let plan = plan_entries(&raw_entries, policy, PlanMode::Check, &services);
     let report = if json {
         format_plan_json(&plan)
     } else {

@@ -2,10 +2,10 @@ use winz::domain::entry::{CompressionMethod, EntryKind, RawEntry, RawPath};
 use winz::domain::issue::{IssueCode, Severity};
 use winz::domain::path::{NormalizedPath, PathSyntaxError, is_macos_metadata_path};
 use winz::domain::plan::{SkipReason, plan_entries};
-use winz::domain::policy::{PlanMode, Policy, SymlinkPolicy, TargetEncoding};
+use winz::domain::policy::{PlanMode, Policy, SourceEncoding, SymlinkPolicy, TargetEncoding};
 use winz::domain::ports::{
-    EncodeError, EncodedFilename, FilenameEncoder, IdentityNormalizer, PathNormalizer,
-    Utf8OnlyEncoder,
+    DecodeError, DomainServices, EncodeError, EncodedFilename, FilenameDecoder, FilenameEncoder,
+    PathNormalizer, Utf8OnlyEncoder,
 };
 
 fn text_file(path: &str) -> RawEntry {
@@ -55,6 +55,29 @@ impl FilenameEncoder for MockCp949Encoder {
     }
 }
 
+struct MockCp949Decoder;
+
+impl FilenameDecoder for MockCp949Decoder {
+    fn decode(
+        &self,
+        raw_bytes: &[u8],
+        utf8_flag: bool,
+        _source_encoding: SourceEncoding,
+    ) -> Result<String, DecodeError> {
+        if utf8_flag {
+            return std::str::from_utf8(raw_bytes)
+                .map(ToOwned::to_owned)
+                .map_err(|_| DecodeError::InvalidUtf8);
+        }
+        if raw_bytes == [0xB0, 0xA1, b'.', b't', b'x', b't'] {
+            return Ok("가.txt".to_owned());
+        }
+        std::str::from_utf8(raw_bytes)
+            .map(ToOwned::to_owned)
+            .map_err(|_| DecodeError::InvalidCp949)
+    }
+}
+
 #[test]
 fn macos_metadata_is_filtered_in_transform_and_warned_in_check() {
     let entries = vec![
@@ -75,13 +98,8 @@ fn macos_metadata_is_filtered_in_transform_and_warned_in_check() {
     ];
 
     let policy = Policy::default();
-    let transform = plan_entries(
-        &entries,
-        &policy,
-        PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
-    );
+    let services = DomainServices::std_default();
+    let transform = plan_entries(&entries, &policy, PlanMode::Transform, &services);
 
     assert_eq!(transform.skipped.len(), 11);
     assert!(
@@ -98,13 +116,7 @@ fn macos_metadata_is_filtered_in_transform_and_warned_in_check() {
     );
     assert_eq!(transform.exit_code(true), 0);
 
-    let check = plan_entries(
-        &entries,
-        &policy,
-        PlanMode::Check,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
-    );
+    let check = plan_entries(&entries, &policy, PlanMode::Check, &services);
     let metadata_warnings: Vec<_> = check
         .issues
         .iter()
@@ -132,8 +144,7 @@ fn keep_metadata_preserves_ds_store_in_transform() {
         &entries,
         &policy,
         PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &DomainServices::std_default(),
     );
     assert!(plan.skipped.is_empty());
     assert_eq!(plan.entries.len(), 2);
@@ -157,8 +168,7 @@ fn user_excludes_skip_matching_entries_in_transform() {
         &entries,
         &policy,
         PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &DomainServices::std_default(),
     );
 
     assert_eq!(plan.skipped.len(), 3);
@@ -196,8 +206,7 @@ fn windows_forbidden_chars_reserved_names_trailing_chars_and_long_paths() {
         &entries,
         &Policy::default(),
         PlanMode::Check,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &DomainServices::std_default(),
     );
 
     let count = |code: IssueCode| plan.issues.iter().filter(|i| i.code == code).count();
@@ -271,8 +280,7 @@ fn normalized_path_parse_and_unsafe_paths() {
         &entries,
         &Policy::default(),
         PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &DomainServices::std_default(),
     );
 
     let unsafe_count = plan
@@ -289,13 +297,16 @@ fn normalized_path_parse_and_unsafe_paths() {
 fn nfd_detection_and_normalized_path_collision() {
     let nfd_entry = text_file("docs/\u{1100}\u{1161}.txt");
     let nfc_entry = text_file("docs/\u{AC00}.txt");
+    let services = DomainServices {
+        normalizer: &HangulTestNormalizer,
+        ..DomainServices::std_default()
+    };
 
     let check_single = plan_entries(
         std::slice::from_ref(&nfd_entry),
         &Policy::default(),
         PlanMode::Check,
-        &HangulTestNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert_eq!(check_single.issues.len(), 1);
     assert_eq!(check_single.issues[0].code, IssueCode::NonNfcPath);
@@ -306,8 +317,7 @@ fn nfd_detection_and_normalized_path_collision() {
         std::slice::from_ref(&nfd_entry),
         &Policy::default(),
         PlanMode::Transform,
-        &HangulTestNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert!(transform_single.issues.is_empty());
     assert_eq!(transform_single.entries.len(), 1);
@@ -320,8 +330,7 @@ fn nfd_detection_and_normalized_path_collision() {
         &[nfc_entry, nfd_entry],
         &Policy::default(),
         PlanMode::Transform,
-        &HangulTestNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert_eq!(collision_plan.issues.len(), 1);
     assert_eq!(
@@ -339,8 +348,7 @@ fn case_insensitive_ntfs_collision_detected() {
         &entries,
         &Policy::default(),
         PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &DomainServices::std_default(),
     );
 
     assert_eq!(plan.issues.len(), 1);
@@ -356,14 +364,12 @@ fn cp949_unencodable_reports_error() {
         target_encoding: TargetEncoding::Cp949,
         ..Default::default()
     };
+    let cp949_services = DomainServices {
+        encoder: &MockCp949Encoder,
+        ..DomainServices::std_default()
+    };
 
-    let plan = plan_entries(
-        &entries,
-        &policy,
-        PlanMode::Transform,
-        &IdentityNormalizer,
-        &MockCp949Encoder,
-    );
+    let plan = plan_entries(&entries, &policy, PlanMode::Transform, &cp949_services);
 
     assert_eq!(plan.entries.len(), 1);
     assert_eq!(plan.entries[0].path.as_str(), "한글.txt");
@@ -376,8 +382,7 @@ fn cp949_unencodable_reports_error() {
         &[text_file("ascii.txt")],
         &policy,
         PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &DomainServices::std_default(),
     );
     assert!(utf8_only_plan.entries.is_empty());
     assert_eq!(utf8_only_plan.issues.len(), 1);
@@ -397,13 +402,13 @@ fn symlink_policies_behave_as_specified() {
         compression: CompressionMethod::Store,
         encrypted: false,
     };
+    let services = DomainServices::std_default();
 
     let skip_plan = plan_entries(
         std::slice::from_ref(&symlink),
         &Policy::default(),
         PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert!(skip_plan.entries.is_empty());
     assert_eq!(skip_plan.skipped.len(), 1);
@@ -422,10 +427,10 @@ fn symlink_policies_behave_as_specified() {
         std::slice::from_ref(&symlink),
         &deref_policy,
         PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert_eq!(deref_plan.entries.len(), 1);
+    assert_eq!(deref_plan.entries[0].kind, EntryKind::File);
     assert!(deref_plan.skipped.is_empty());
     assert!(deref_plan.issues.is_empty());
 
@@ -433,13 +438,7 @@ fn symlink_policies_behave_as_specified() {
         symlink_policy: SymlinkPolicy::Error,
         ..Default::default()
     };
-    let err_plan = plan_entries(
-        &[symlink],
-        &err_policy,
-        PlanMode::Transform,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
-    );
+    let err_plan = plan_entries(&[symlink], &err_policy, PlanMode::Transform, &services);
     assert!(err_plan.entries.is_empty());
     assert_eq!(err_plan.issues.len(), 1);
     assert_eq!(err_plan.issues[0].code, IssueCode::SymlinkEncountered);
@@ -496,8 +495,7 @@ fn zip_bytes_missing_utf8_flag_invalid_encoding_and_unicode_extra_mismatch() {
         &entries,
         &Policy::default(),
         PlanMode::Check,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &DomainServices::std_default(),
     );
 
     assert!(
@@ -520,6 +518,25 @@ fn zip_bytes_missing_utf8_flag_invalid_encoding_and_unicode_extra_mismatch() {
     );
     assert!(check.entries.iter().any(|e| e.path.as_str() == "ascii.txt"));
     assert!(!check.issues.iter().any(|i| i.path == "ascii.txt"));
+
+    let cp949_policy = Policy {
+        target_encoding: TargetEncoding::Cp949,
+        ..Default::default()
+    };
+    let cp949_services = DomainServices {
+        encoder: &MockCp949Encoder,
+        decoder: &MockCp949Decoder,
+        ..DomainServices::std_default()
+    };
+    let cp949_check = plan_entries(
+        &[entries[1].clone()],
+        &cp949_policy,
+        PlanMode::Check,
+        &cp949_services,
+    );
+    assert!(cp949_check.issues.is_empty());
+    assert_eq!(cp949_check.entries.len(), 1);
+    assert_eq!(cp949_check.entries[0].path.as_str(), "가.txt");
 }
 
 #[test]
@@ -544,8 +561,7 @@ fn unsupported_compression_and_encrypted_entries_fail_in_both_modes() {
             &entries,
             &Policy::default(),
             mode,
-            &IdentityNormalizer,
-            &Utf8OnlyEncoder,
+            &DomainServices::std_default(),
         );
         assert!(plan.entries.is_empty());
         assert!(
@@ -565,12 +581,12 @@ fn unsupported_compression_and_encrypted_entries_fail_in_both_modes() {
 
 #[test]
 fn exit_codes_distinguish_ok_error_and_strict_warning() {
+    let services = DomainServices::std_default();
     let clean = plan_entries(
         &[text_file("clean.txt")],
         &Policy::default(),
         PlanMode::Check,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert_eq!(clean.exit_code(false), 0);
     assert_eq!(clean.exit_code(true), 0);
@@ -579,8 +595,7 @@ fn exit_codes_distinguish_ok_error_and_strict_warning() {
         &[text_file(".DS_Store")],
         &Policy::default(),
         PlanMode::Check,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert_eq!(warn_only.exit_code(false), 0);
     assert_eq!(warn_only.exit_code(true), 2);
@@ -589,8 +604,7 @@ fn exit_codes_distinguish_ok_error_and_strict_warning() {
         &[text_file(".DS_Store"), text_file("CON.txt")],
         &Policy::default(),
         PlanMode::Check,
-        &IdentityNormalizer,
-        &Utf8OnlyEncoder,
+        &services,
     );
     assert_eq!(error_and_warn.exit_code(false), 1);
     assert_eq!(error_and_warn.exit_code(true), 1);

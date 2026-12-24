@@ -1,3 +1,4 @@
+pub mod codec;
 pub mod fs_source;
 pub mod zip_source;
 pub mod zip_writer;
@@ -11,6 +12,7 @@ use crate::domain::plan::ArchivePlan;
 pub enum AdapterError {
     NotImplemented(&'static str),
     Io(std::io::Error),
+    InvalidPattern(String),
 }
 
 impl fmt::Display for AdapterError {
@@ -18,6 +20,7 @@ impl fmt::Display for AdapterError {
         match self {
             Self::NotImplemented(feature) => write!(f, "not implemented yet: {feature}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::InvalidPattern(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -25,7 +28,7 @@ impl fmt::Display for AdapterError {
 impl std::error::Error for AdapterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotImplemented(_) => None,
+            Self::NotImplemented(_) | Self::InvalidPattern(_) => None,
             Self::Io(err) => Some(err),
         }
     }
