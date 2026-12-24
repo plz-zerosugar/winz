@@ -1,0 +1,5 @@
+[package]
+name = "winz"
+version = "0.1.0"
+edition = "2024"
+description = "Create, fix, and check Windows-compatible ZIP archives from macOS"
