@@ -86,6 +86,7 @@ src/
   - `ZipBytes { raw_bytes: Vec<u8>, utf8_flag: bool, unicode_extra_path: Option<String> }`: 기존 ZIP 헤더에서 읽은 원시 바이트와 플래그
 - **`Policy`** (확정 기본값):
   - `target_encoding: TargetEncoding::Utf8` (GPBF bit 11 설정)
+  - `source_encoding: SourceEncoding::Auto` (`winz fix --from-encoding` 입력 판별 기준, 구현 검토 단계에서 수용)
   - `exclude_macos_metadata: true`
   - `extra_excludes: Vec<String>`
   - `symlink_policy: SymlinkPolicy::SkipWarn`
