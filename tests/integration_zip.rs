@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -307,18 +308,19 @@ fn pack_normalizes_nfd_hangul_filters_macos_metadata_keeps_thumbs_and_cross_veri
         "check failed: stdout={check_out} stderr={check_err}"
     );
 
-    // Cross-verify with /usr/bin/unzip -t
-    let unzip_status = Command::new("/usr/bin/unzip")
-        .args(["-t", output_zip.to_str().unwrap()])
-        .output()
-        .expect("run /usr/bin/unzip -t");
-    assert!(
-        unzip_status.status.success(),
-        "unzip -t failed: {}",
-        String::from_utf8_lossy(&unzip_status.stderr)
-    );
+    #[cfg(target_os = "macos")]
+    {
+        let unzip_status = Command::new("/usr/bin/unzip")
+            .args(["-t", output_zip.to_str().unwrap()])
+            .output()
+            .expect("run /usr/bin/unzip -t");
+        assert!(
+            unzip_status.status.success(),
+            "unzip -t failed: {}",
+            String::from_utf8_lossy(&unzip_status.stderr)
+        );
+    }
 
-    // Cross-verify with Python zipfile.ZipFile
     let py_script = r#"
 import sys, unicodedata, zipfile
 with zipfile.ZipFile(sys.argv[1], 'r') as zf:
@@ -332,17 +334,19 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert zf.read('문서/Thumbs.db') == b'windows-thumbs'
     assert zf.read('문서/empty.txt') == b''
 "#;
-    let py_out = Command::new("/opt/homebrew/bin/python3")
+    let python_bin = if cfg!(windows) { "python" } else { "python3" };
+    let py_out = Command::new(python_bin)
         .args(["-c", py_script, output_zip.to_str().unwrap()])
         .output()
-        .expect("run python3 zipfile verification");
+        .expect("run python zipfile verification");
     assert!(
         py_out.status.success(),
-        "python3 zipfile check failed: {}",
+        "python zipfile check failed: {}",
         String::from_utf8_lossy(&py_out.stderr)
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn real_macos_ditto_archive_is_flagged_by_check_and_repaired_by_fix() {
     let temp = TempDir::new("ditto-fix");
@@ -566,6 +570,7 @@ fn stale_unicode_extra_field_0x7075_warns_in_check_and_is_stripped_by_fix() {
     assert_eq!(recheck_strict, EXIT_OK);
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_policies_skip_strict_error_and_deref() {
     let temp = TempDir::new("symlinks");
