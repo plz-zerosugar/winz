@@ -19,18 +19,18 @@ macOS で作成した ZIP ファイルが Windows で不具合を起こす主な
 
 ビルドとインストールには、Rust Edition 2024 に対応した Rust ツールチェーン（`rustc` 1.85 以上と `cargo`）が必要です。
 
-1. `dev` ブランチからいずれかの方法で `winz` をインストールします。
+1. いずれかの方法で `winz` をインストールします。
 
    GitHub から直接インストールする場合:
 
    ```bash
-   cargo install --git https://github.com/plz-zerosugar/winz.git --branch dev
+   cargo install --git https://github.com/plz-zerosugar/winz.git
    ```
 
    リポジトリをクローンしてローカルからインストールする場合:
 
    ```bash
-   git clone -b dev https://github.com/plz-zerosugar/winz.git
+   git clone https://github.com/plz-zerosugar/winz.git
    cd winz
    cargo install --path .
    ```

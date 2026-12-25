@@ -158,15 +158,15 @@ winz check <TARGET> [OPTIONS]
 
 ## 5. 단계별 구현 계획 및 의존성 전략
 
-### Phase 1 (현재 골격): `std` 전용 순수 도메인 및 CLI 계약
-- 외부 크레이트 없이 즉시 컴파일·테스트 가능한 상태로 `src/domain/`, `src/adapters/`, `src/cli.rs` 골격과 핵심 규칙(메타데이터 판별, Windows 경로 규칙, 충돌 감지, `plan_entries`, CLI 파서/종료 코드)을 구축합니다.
+### Phase 1 (완료): `std` 전용 순수 도메인 및 CLI 계약
+- 외부 크레이트 없이 즉시 컴파일·테스트 가능한 상태로 `src/domain/`, `src/adapters/`, `src/cli.rs` 골격과 핵심 규칙(메타데이터 판별, Windows 경로 규칙, 충돌 감지, `plan_entries`, CLI 파서/종료 코드)을 구축했습니다.
 
-### Phase 2 (구현 완료): 실기능 I/O 및 외부 크레이트 연동
+### Phase 2 (완료): 실기능 I/O 및 외부 크레이트 연동
 - `unicode-normalization`: 전체 Unicode NFC 정규화 (`UnicodeNfcNormalizer`)
 - `encoding_rs`: CP949(EUC-KR/UHC) 및 UTF-8 인코딩·디코딩 (`WindowsFilenameCodec`)
 - `flate2` + `crc32fast`: 직접 바이트 수준 ZIP 헤더 제어(GPBF bit 11, `0x7075` 제거, ZIP64, Data Descriptor 판독, CRC32 무결성 검증, 원자적 임시 파일 교체)
 - `walkdir`, `globset`: 로컬 디렉터리 탐색(`FsSource`) 및 `--exclude` 글롭 매칭(`GlobExcludeMatcher`)
 
-### Phase 3 (실환경 검증)
-- 로컬 바이너리 헤더 검증 테스트(GPBF bit 11, 원시 파일명 바이트, `0x7075` 부재, 메타데이터 부재)
-- GitHub Actions `windows-latest`에서 PowerShell `Expand-Archive` 및 .NET `ZipFile`로 실제 압축 해제 후 한글 파일명과 SHA-256 해시 일치 확인
+### Phase 3 (완료): 실환경 검증
+- 로컬 바이너리 헤더 검증 테스트(GPBF bit 11, 원시 파일명 바이트, `0x7075` 부재, 메타데이터 부재, 실제 macOS `ditto` 복구 및 `unzip`/Python `zipfile` 교차 검증)
+- GitHub Actions `windows-latest`에서 PowerShell `Expand-Archive`, .NET `System.IO.Compression.ZipFile`(UTF-8 및 CP949), 7-Zip으로 실제 NTFS 압축 해제 후 NFC 파일명과 SHA-256 해시 일치 확인 (`.github/workflows/ci.yml`, `.github/workflows/macos.yml`)

@@ -10,18 +10,18 @@
 
 `winz`를 빌드하고 설치하려면 Rust Edition 2024를 지원하는 Rust 툴체인(`rustc` 1.85 이상과 `cargo`)이 필요합니다.
 
-1. `dev` 브랜치에서 두 가지 방법 가운데 하나를 선택해 설치합니다.
+1. 두 가지 방법 가운데 하나를 선택해 설치합니다.
 
    GitHub에서 바로 설치하는 방법:
 
    ```bash
-   cargo install --git https://github.com/plz-zerosugar/winz.git --branch dev
+   cargo install --git https://github.com/plz-zerosugar/winz.git
    ```
 
    저장소를 복제한 뒤 로컬 경로에서 설치하는 방법:
 
    ```bash
-   git clone -b dev https://github.com/plz-zerosugar/winz.git
+   git clone https://github.com/plz-zerosugar/winz.git
    cd winz
    cargo install --path .
    ```

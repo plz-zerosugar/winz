@@ -19,18 +19,18 @@ macOS archives often break on Windows for four reasons:
 
 You need a Rust toolchain that supports Rust Edition 2024 (`rustc` 1.85 or later and `cargo`).
 
-1. Install `winz` from the `dev` branch using either method.
+1. Install `winz` using either method.
 
    Install directly from GitHub:
 
    ```bash
-   cargo install --git https://github.com/plz-zerosugar/winz.git --branch dev
+   cargo install --git https://github.com/plz-zerosugar/winz.git
    ```
 
    Or clone the repository and install locally:
 
    ```bash
-   git clone -b dev https://github.com/plz-zerosugar/winz.git
+   git clone https://github.com/plz-zerosugar/winz.git
    cd winz
    cargo install --path .
    ```
