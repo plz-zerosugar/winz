@@ -80,8 +80,8 @@ If `winz` finds compatibility problems, it prints each issue with its severity, 
 
 ```text
 planned: 1, skipped: 0, issues: 3
-[error] missing_utf8_flag (한글.txt): non-ASCII ZIP entry is missing the UTF-8 flag (GPBF bit 11)
-[error] non_nfc_path (한글.txt): filename is not in Unicode NFC form
+[error] missing_utf8_flag (résumé.pdf): non-ASCII ZIP entry is missing the UTF-8 flag (GPBF bit 11)
+[error] non_nfc_path (résumé.pdf): filename is not in Unicode NFC form
 [warning] macos_metadata (.DS_Store): macOS metadata entry found
 ```
 

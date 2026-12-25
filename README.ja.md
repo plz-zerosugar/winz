@@ -103,18 +103,13 @@ winz pack ./プロジェクト -o ./release.zip --dry-run
 winz pack ./プロジェクト --exclude "*.log" --exclude "node_modules" -o ./プロジェクト.zip
 ```
 
-### レガシー韓国語 Windows ツール向けに CP949 を指定する
+### 濁点・半濁点を含む日本語ファイル名を Windows 向けにまとめる
 
-既定の UTF-8 モード（GPBF bit 11）は、Windows 10 および 11 で日本語・韓国語・欧文などの Unicode ファイル名をそのまま扱えます。UTF-8 フラグに対応していない古い韓国語 Windows ツールへ渡す必要がある場合のみ、`--encoding cp949` を指定します。
-
-```bash
-winz pack ./한글폴더 --encoding cp949 -o ./legacy_cp949.zip
-```
-
-CP949 で表現できない文字（絵文字など）がファイル名に含まれる場合、文字欠落を防ぐためエラーで中断します。逆に、CP949 の既存 ZIP を UTF-8 へ変換する場合は `--from-encoding cp949` を指定します。
+既定の UTF-8 モード（GPBF bit 11）と NFC 正規化により、`パソコン.txt` や `データ定義.xlsx` のような濁点・半濁点を含む日本語ファイル名も Windows 10 および 11 で文字崩れなく展開できます。圧縮後に `winz check --strict` で確認すると、配信前の不備を防げます。
 
 ```bash
-winz fix ./legacy_cp949.zip --from-encoding cp949 --encoding utf8 -o ./converted.zip
+winz pack ./パソコン資料 -o ./配布用.zip
+winz check --strict ./配布用.zip
 ```
 
 ### 既存の ZIP ファイルをその場で安全に上書きする
@@ -148,7 +143,7 @@ winz pack <PATH>... [OPTIONS]
 | オプション | 既定値 | 説明 |
 |---|---|---|
 | `-o, --output <FILE>` | 単一入力は `<NFC名>.zip`、複数入力は `archive.zip` | 出力先 ZIP のパスを指定します。 |
-| `--encoding <utf8\|cp949>` | `utf8` | 出力ファイル名の文字エンコーディングを指定します。 |
+| `--encoding <utf8\|cp949>` | `utf8` | 出力ファイル名の文字エンコーディングを指定します（`cp949` は旧韓国語 Windows ツール向け）。 |
 | `--level <0..9>` | `6` | Deflate の圧縮レベルを指定します。`0` は無圧縮（`Store`）で記録します。 |
 | `--exclude <PATTERN>` | なし | 追加で除外する glob パターンを指定します。繰り返し指定できます。 |
 | `--keep-metadata` | 無効 | 既定の macOS メタデータ除外を無効にします。 |
@@ -168,7 +163,7 @@ winz fix <INPUT.zip> [OPTIONS]
 |---|---|---|
 | `-o, --output <FILE>` | `<NFC元ファイル名>-win.zip` | 出力先 ZIP のパスを指定します。 |
 | `--from-encoding <auto\|utf8\|cp949>` | `auto` | GPBF bit 11 が立っていない入力ファイル名の解釈方式を指定します。 |
-| `--encoding <utf8\|cp949>` | `utf8` | 出力ファイル名の文字エンコーディングを指定します。 |
+| `--encoding <utf8\|cp949>` | `utf8` | 出力ファイル名の文字エンコーディングを指定します（`cp949` は旧韓国語 Windows ツール向け）。 |
 | `--level <0..9>` | `6` | Deflate の圧縮レベルを指定します。 |
 | `--keep-metadata` | 無効 | 既定の macOS メタデータ除去を無効にします。 |
 | `--symlinks <skip\|deref\|error>` | `skip` | シンボリックリンクの処理ポリシーを指定します。 |
