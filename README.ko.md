@@ -237,3 +237,7 @@ cargo test
 
 - [아키텍처 및 CLI 명세](doc/architecture.md)
 - [저장소 개발 가이드](AGENTS.md)
+
+## 라이선스
+
+`winz`는 [MIT 라이선스](LICENSE)로 배포됩니다.

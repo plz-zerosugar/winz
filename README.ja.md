@@ -241,3 +241,7 @@ cargo test
 
 - [アーキテクチャおよび CLI 仕様（韓国語）](doc/architecture.md)
 - [リポジトリ開発ガイド（韓国語）](AGENTS.md)
+
+## ライセンス
+
+`winz` は [MIT ライセンス](LICENSE)の下で提供されています。

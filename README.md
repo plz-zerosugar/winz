@@ -246,3 +246,7 @@ Read these documents for architecture and repository conventions:
 
 - [Architecture and CLI specification (Korean)](doc/architecture.md)
 - [Repository development guide (Korean)](AGENTS.md)
+
+## License
+
+`winz` is licensed under the [MIT License](LICENSE).
