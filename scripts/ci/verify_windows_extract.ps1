@@ -113,24 +113,32 @@ try {
     [System.IO.Compression.ZipFile]::ExtractToDirectory($packedCp949, $dest5, $cp949)
     Assert-ExtractedTree -ExtractRoot $dest5 -Expected $expectedFiles -Label "packed-cp949 / .NET ZipFile (CP949)"
 
-    # 6. Windows built-in tar.exe on UTF-8 archives
-    $tarExe = Join-Path $env:SystemRoot "System32\tar.exe"
-    if (Test-Path -LiteralPath $tarExe) {
-        $dest6 = Join-Path $workRoot "utf8-windows-tar"
-        New-Item -ItemType Directory -Path $dest6 -Force | Out-Null
-        & $tarExe -xf $packedUtf8 -C $dest6
-        if ($LASTEXITCODE -ne 0) {
-            throw "tar.exe failed extracting packed-utf8.zip with exit code $LASTEXITCODE"
-        }
-        Assert-ExtractedTree -ExtractRoot $dest6 -Expected $expectedFiles -Label "packed-utf8 / Windows tar.exe"
+    # 6. 7-Zip (7z.exe) on UTF-8 archives (preinstalled on GitHub windows-latest)
+    $sevenZipCmd = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+    $sevenZipExe = if ($null -ne $sevenZipCmd) {
+        $sevenZipCmd.Source
+    } elseif (Test-Path -LiteralPath "C:\Program Files\7-Zip\7z.exe") {
+        "C:\Program Files\7-Zip\7z.exe"
+    } else {
+        $null
+    }
 
-        $dest7 = Join-Path $workRoot "ditto-fixed-windows-tar"
-        New-Item -ItemType Directory -Path $dest7 -Force | Out-Null
-        & $tarExe -xf $fixedDitto -C $dest7
+    if ($null -ne $sevenZipExe) {
+        $dest6 = Join-Path $workRoot "utf8-7zip"
+        New-Item -ItemType Directory -Path $dest6 -Force | Out-Null
+        & $sevenZipExe x -y "-o$dest6" $packedUtf8 | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            throw "tar.exe failed extracting fixed-from-ditto.zip with exit code $LASTEXITCODE"
+            throw "7z.exe failed extracting packed-utf8.zip with exit code $LASTEXITCODE"
         }
-        Assert-ExtractedTree -ExtractRoot $dest7 -Expected $expectedFiles -Label "fixed-from-ditto / Windows tar.exe"
+        Assert-ExtractedTree -ExtractRoot $dest6 -Expected $expectedFiles -Label "packed-utf8 / 7-Zip"
+
+        $dest7 = Join-Path $workRoot "ditto-fixed-7zip"
+        New-Item -ItemType Directory -Path $dest7 -Force | Out-Null
+        & $sevenZipExe x -y "-o$dest7" $fixedDitto | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "7z.exe failed extracting fixed-from-ditto.zip with exit code $LASTEXITCODE"
+        }
+        Assert-ExtractedTree -ExtractRoot $dest7 -Expected $expectedFiles -Label "fixed-from-ditto / 7-Zip"
     }
 }
 finally {
