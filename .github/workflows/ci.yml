@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,33 +36,33 @@ jobs:
       - name: Run test suite
         run: cargo test
 
-  macos-fixtures:
-    name: Build macOS ZIP fixtures
-    runs-on: macos-latest
+  build-fixtures:
+    name: Build ZIP fixtures (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
         run: cargo build --release
-      - name: Generate macOS ZIP fixtures
-        run: bash scripts/ci/generate_macos_fixtures.sh target/release/winz ci-artifacts
+      - name: Generate NFD and macOS-style ZIP fixtures
+        run: bash scripts/ci/generate_unix_fixtures.sh target/release/winz ci-artifacts
       - name: Upload ZIP fixtures
         uses: actions/upload-artifact@v4
         with:
-          name: macos-winz-fixtures
+          name: winz-ci-fixtures
           path: ci-artifacts
           retention-days: 7
 
   windows-extract:
     name: Verify extraction on Windows
     runs-on: windows-latest
-    needs: macos-fixtures
+    needs: build-fixtures
     steps:
       - uses: actions/checkout@v4
-      - name: Download macOS ZIP fixtures
+      - name: Download ZIP fixtures
         uses: actions/download-artifact@v4
         with:
-          name: macos-winz-fixtures
+          name: winz-ci-fixtures
           path: ci-artifacts
       - name: Extract and verify on Windows NTFS
         shell: pwsh
