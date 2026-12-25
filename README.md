@@ -1,14 +1,24 @@
 # winz
 
-`winz`는 macOS에서 만든 ZIP 파일을 Windows에서 문제없이 열 수 있게 생성하고 복구하는 Rust CLI 도구입니다. Windows 압축 해제 실패와 한글 자소 분리(NFD)를 방지하고, 불필요한 macOS 메타데이터를 제거합니다.
+English | [한국어](README.ko.md) | [日本語](README.ja.md)
 
-새 압축 파일을 만들 때는 `pack`을, 기존 macOS ZIP 파일을 고칠 때는 `fix`를 사용합니다. 파일을 변경하지 않고 호환성만 점검할 때는 `check`를 실행합니다.
+`winz` is a Rust CLI tool that creates and repairs Windows-compatible ZIP archives on macOS. It prevents Windows extraction failures, normalizes Unicode NFD filenames to NFC, and strips macOS metadata files.
 
-## 설치
+Use `pack` to create a new archive, `fix` to repair an existing macOS archive, and `check` to inspect an archive or directory without modifying files.
 
-`winz`를 빌드하고 설치하려면 Rust Edition 2024를 지원하는 Rust 툴체인(`rustc` 1.85 이상과 `cargo`)이 필요합니다.
+## What `winz` fixes
 
-1. 저장소를 복제한 뒤 로컬 경로에서 설치합니다.
+macOS archives often break on Windows for three reasons.
+
+- **Missing UTF-8 flags and Windows path errors.** Standard macOS tools write UTF-8 filenames without setting ZIP General Purpose Bit Flag (GPBF) bit 11 (`0x0800`). `winz` sets bit 11 by default and catches Windows forbidden characters, reserved device names, trailing spaces or dots, case-insensitive collisions, Zip Slip paths, and unsupported compression methods.
+- **Unicode NFD filename decomposition.** macOS stores decomposed Unicode filenames that split Hangul syllables (`한` into `ㅎㅏㄴ`), Japanese dakuten (`パ` into `ハ゜`), and accented Latin characters (`café` into `café`) on Windows. `winz` normalizes every path to Unicode NFC and strips stale `0x7075` Info-ZIP Unicode Path extra fields during `fix`.
+- **macOS metadata leaks.** `winz` excludes `.DS_Store`, `__MACOSX/`, AppleDouble `._*` files, and related macOS metadata while preserving Windows metadata such as `Thumbs.db` and `desktop.ini`.
+
+## Install
+
+You need a Rust toolchain that supports Rust Edition 2024 (`rustc` 1.85 or later and `cargo`).
+
+1. Clone the repository and install from the local checkout.
 
    ```bash
    git clone -b dev https://github.com/plz-zerosugar/winz.git
@@ -16,57 +26,57 @@
    cargo install --path .
    ```
 
-   저장소를 복제하지 않고 GitHub에서 바로 설치하려면 아래 명령어를 실행합니다.
+   To install directly from GitHub without cloning, run this command instead.
 
    ```bash
    cargo install --git https://github.com/plz-zerosugar/winz.git --branch dev
    ```
 
-2. 설치한 바이너리가 `PATH`에서 실행되는지 확인합니다.
+2. Confirm that `winz` runs from your `PATH`.
 
    ```bash
    winz --version
    ```
 
-   설치가 정상적으로 끝났다면 `winz 0.1.0`이 출력됩니다. `winz` 명령어를 찾지 못한다면 `~/.cargo/bin`이 셸의 `PATH`에 포함되어 있는지 확인하십시오.
+   The command prints `winz 0.1.0`. If your shell cannot find `winz`, add `~/.cargo/bin` to your `PATH`.
 
-## 빠른 시작
+## Quick start
 
-가장 자주 쓰는 세 가지 작업입니다. 모든 예시는 `한글폴더`와 `파인더압축.zip`이 현재 디렉터리에 있다고 가정합니다.
+These examples assume a directory named `project` and an existing archive named `finder-archive.zip` in your current working directory.
 
-### 새 Windows 호환 ZIP 만들기
+### Create a Windows-compatible ZIP
 
-로컬 파일이나 폴더를 압축하려면 `winz pack`을 실행합니다.
+Run `winz pack` on one or more files or directories.
 
 ```bash
-winz pack ./한글폴더
+winz pack ./project
 ```
 
-`-o`를 생략하면 단일 폴더 기준으로 NFC 정규화된 이름인 `./한글폴더.zip`을 생성합니다. macOS 메타데이터는 제외되며, 모든 파일명은 NFC UTF-8과 GPBF bit 11 플래그로 기록됩니다.
+When you omit `-o`, `winz` writes an NFC-normalized archive named `./project.zip` for a single directory input. It omits macOS metadata and encodes every entry in NFC UTF-8 with GPBF bit 11 enabled.
 
 ```text
 planned: 4, skipped: 2, issues: 0
 ```
 
-### 기존 macOS ZIP 파일 복구하기
+### Repair an existing macOS ZIP
 
-Finder나 `ditto`, 일반 `zip` 명령어로 이미 압축된 파일을 Windows 호환 형식으로 다시 만들려면 `winz fix`를 실행합니다.
-
-```bash
-winz fix ./파인더압축.zip
-```
-
-원본 파일은 변경하지 않고 같은 디렉터리에 `./파인더압축-win.zip`을 생성합니다. 이 과정에서 macOS 메타데이터와 충돌 가능성이 있는 오래된 `0x7075` Extra Field를 제거하고 파일명을 NFC UTF-8로 다시 기록합니다.
-
-### 전달 전에 Windows 호환성만 점검하기
-
-ZIP 파일이나 디렉터리를 수정하지 않고 문제점만 확인하려면 `winz check`를 실행합니다.
+Run `winz fix` on an archive created by Finder, `ditto`, or `zip`.
 
 ```bash
-winz check ./파인더압축.zip
+winz fix ./finder-archive.zip
 ```
 
-호환성 문제가 발견되면 각 항목의 심각도, 오류 코드, 경로, 설명을 출력하고 종료 코드 `1`로 종료합니다.
+`winz` leaves the original file untouched and writes `./finder-archive-win.zip` next to it. It removes macOS metadata entries, strips stale `0x7075` extra fields, and rewrites every path in NFC UTF-8.
+
+### Inspect compatibility without modifying files
+
+Run `winz check` on a ZIP archive or a local directory.
+
+```bash
+winz check ./finder-archive.zip
+```
+
+If `winz` finds compatibility problems, it prints each issue with its severity, code, path, and reason, then exits with code `1`.
 
 ```text
 planned: 1, skipped: 0, issues: 3
@@ -75,59 +85,59 @@ planned: 1, skipped: 0, issues: 3
 [warning] macos_metadata (.DS_Store): macOS metadata entry found
 ```
 
-## 상황별 사용 방법
+## Common tasks
 
-### 압축 전에 포함 및 제외 결과 미리 보기
+### Preview planned changes before writing
 
-실제 ZIP 파일을 쓰지 않고 어떤 파일이 포함되거나 제외되는지 먼저 확인하려면 `--dry-run`을 붙입니다.
+Add `--dry-run` to inspect planned entries, skipped files, and diagnostics without creating a ZIP file.
 
 ```bash
-winz pack ./프로젝트 -o ./전달용.zip --dry-run
+winz pack ./project -o ./release.zip --dry-run
 ```
 
-### 특정 파일 패턴 추가로 제외하기
+### Exclude additional patterns
 
-빌드 산출물이나 로그 파일을 제외하려면 `--exclude`를 반복 지정합니다. 슬래시(`/`)가 없는 패턴은 전체 경로와 개별 경로 세그먼트에 모두 매칭됩니다.
+Repeat `--exclude` to skip build artifacts or log files. Patterns without `/` match both full paths and individual path segments.
 
 ```bash
-winz pack ./프로젝트 --exclude "*.log" --exclude "node_modules" -o ./프로젝트.zip
+winz pack ./project --exclude "*.log" --exclude "node_modules" -o ./project.zip
 ```
 
-### 구형 Windows 도구용 CP949 인코딩으로 압축하기
+### Target legacy Korean Windows tools with CP949
 
-UTF-8 플래그(GPBF bit 11)를 지원하지 않는 구형 프로그램에 전달해야 한다면 `--encoding cp949`를 지정합니다.
+Default UTF-8 mode (GPBF bit 11) works across modern Windows 10 and 11 tools for Korean, Japanese, European, and other Unicode filenames. If you must send an archive to a legacy Korean Windows parser that requires CP949, pass `--encoding cp949`.
 
 ```bash
-winz pack ./한글폴더 --encoding cp949 -o ./전달용_cp949.zip
+winz pack ./한글폴더 --encoding cp949 -o ./legacy_cp949.zip
 ```
 
-CP949로 표현할 수 없는 문자(이모지나 일부 확장 문자)가 파일명에 포함되어 있으면 데이터 손실을 막기 위해 압축을 중단하고 오류를 반환합니다. 반대로 CP949로 인코딩된 기존 ZIP을 UTF-8로 변환하려면 `--from-encoding cp949`를 사용합니다.
+If any filename contains a character that CP949 cannot represent, such as an emoji, `winz` stops with an error instead of dropping characters. To convert an existing CP949 archive to UTF-8, pass `--from-encoding cp949`.
 
 ```bash
-winz fix ./구형압축.zip --from-encoding cp949 --encoding utf8 -o ./변환완료.zip
+winz fix ./legacy_cp949.zip --from-encoding cp949 --encoding utf8 -o ./converted.zip
 ```
 
-### 원본 ZIP 파일을 제자리에서 안전하게 교체하기
+### Replace an existing archive in place
 
-출력 파일이 이미 존재할 때 덮어쓰기를 허용하려면 `--force`를 지정합니다. `winz`는 출력 파일과 같은 디렉터리에 임시 파일(`.winz-tmp-...`)을 먼저 작성해 디스크 동기화까지 마친 뒤 원자적으로 이름을 바꿉니다.
+By default, `winz` refuses to overwrite an existing output file. Pass `--force` to allow replacement. `winz` writes to a sibling temporary file (`.winz-tmp-...`), flushes it to disk with `sync_all`, and renames it atomically so a mid-run error never corrupts the original file.
 
 ```bash
-winz fix ./파인더압축.zip -o ./파인더압축.zip --force
+winz fix ./finder-archive.zip -o ./finder-archive.zip --force
 ```
 
-### 스크립트나 CI에서 엄격하게 검사하기
+### Enforce strict checks in scripts and CI
 
-경고 항목(macOS 메타데이터, 260자 이상 경로, 심볼릭 링크, `0x7075` Extra Field 불일치)도 실패로 처리하려면 `--strict`를, 기계가 파싱할 수 있는 출력이 필요하면 `--json`을 사용합니다.
+Pass `--strict` to fail on warnings (exit code `2`) and `--json` to emit machine-readable output.
 
 ```bash
-winz check --strict --json ./전달용.zip
+winz check --strict --json ./release.zip
 ```
 
 ```json
 {"planned":4,"skipped":0,"issues":[]}
 ```
 
-## 명령어 및 정책 참조
+## Command reference
 
 ### `winz pack`
 
@@ -135,18 +145,18 @@ winz check --strict --json ./전달용.zip
 winz pack <PATH>... [OPTIONS]
 ```
 
-| 옵션 | 기본값 | 설명 |
+| Option | Default | Description |
 |---|---|---|
-| `-o, --output <FILE>` | 단일 입력 `<NFC-이름>.zip`, 복수 입력 `archive.zip` | 출력 ZIP 경로를 지정합니다. |
-| `--encoding <utf8\|cp949>` | `utf8` | 출력 ZIP 파일명의 인코딩을 지정합니다. |
-| `--level <0..9>` | `6` | Deflate 압축 레벨을 지정합니다. `0`은 무압축(`Store`)으로 기록합니다. |
-| `--exclude <PATTERN>` | 없음 | 추가로 제외할 글롭 패턴을 지정합니다. 여러 번 사용할 수 있습니다. |
-| `--keep-metadata` | 꺼짐 | 기본 macOS 메타데이터 제외를 비활성화합니다. |
-| `--symlinks <skip\|deref\|error>` | `skip` | 심볼릭 링크를 건너뛸지(`skip`), 대상 파일 내용을 복사할지(`deref`), 오류로 중단할지(`error`) 지정합니다. |
-| `--dry-run` | 꺼짐 | ZIP 파일을 생성하지 않고 계획과 진단 결과만 출력합니다. |
-| `--strict` | 꺼짐 | 오류가 없더라도 경고가 있으면 실패(종료 코드 `2`)로 처리합니다. |
-| `--force` | 꺼짐 | 출력 파일이 이미 있을 때 덮어쓰기를 허용합니다. |
-| `--json` | 꺼짐 | 실행 결과를 JSON 형식으로 출력합니다. |
+| `-o, --output <FILE>` | `<NFC-name>.zip` for one input, `archive.zip` for multiple | Output ZIP path. |
+| `--encoding <utf8\|cp949>` | `utf8` | Target filename encoding. |
+| `--level <0..9>` | `6` | Deflate compression level. Level `0` writes uncompressed `Store` entries. |
+| `--exclude <PATTERN>` | None | Additional glob exclude pattern. Repeat as needed. |
+| `--keep-metadata` | Off | Keep macOS metadata files instead of excluding them. |
+| `--symlinks <skip\|deref\|error>` | `skip` | Skip symlinks with a warning (`skip`), pack the target file contents (`deref`), or fail (`error`). |
+| `--dry-run` | Off | Print the plan and diagnostics without writing a ZIP file. |
+| `--strict` | Off | Treat warnings as failure (exit code `2`). |
+| `--force` | Off | Overwrite an existing output file. |
+| `--json` | Off | Emit JSON output. |
 
 ### `winz fix`
 
@@ -154,18 +164,18 @@ winz pack <PATH>... [OPTIONS]
 winz fix <INPUT.zip> [OPTIONS]
 ```
 
-| 옵션 | 기본값 | 설명 |
+| Option | Default | Description |
 |---|---|---|
-| `-o, --output <FILE>` | `<NFC-원본명>-win.zip` | 출력 ZIP 경로를 지정합니다. |
-| `--from-encoding <auto\|utf8\|cp949>` | `auto` | GPBF bit 11이 꺼진 원본 파일명을 해석할 인코딩 판별 방식을 지정합니다. |
-| `--encoding <utf8\|cp949>` | `utf8` | 출력 ZIP 파일명의 인코딩을 지정합니다. |
-| `--level <0..9>` | `6` | Deflate 압축 레벨을 지정합니다. |
-| `--keep-metadata` | 꺼짐 | 기본 macOS 메타데이터 제거를 비활성화합니다. |
-| `--symlinks <skip\|deref\|error>` | `skip` | 심볼릭 링크 처리 정책을 지정합니다. |
-| `--dry-run` | 꺼짐 | 변환 파일을 생성하지 않고 계획과 진단 결과만 출력합니다. |
-| `--strict` | 꺼짐 | 경고가 있으면 실패(종료 코드 `2`)로 처리합니다. |
-| `--force` | 꺼짐 | 기존 출력 파일 덮어쓰기를 허용합니다. |
-| `--json` | 꺼짐 | 실행 결과를 JSON 형식으로 출력합니다. |
+| `-o, --output <FILE>` | `<NFC-stem>-win.zip` | Output ZIP path. |
+| `--from-encoding <auto\|utf8\|cp949>` | `auto` | Encoding detection mode for source entries that lack GPBF bit 11. |
+| `--encoding <utf8\|cp949>` | `utf8` | Target filename encoding. |
+| `--level <0..9>` | `6` | Deflate compression level. |
+| `--keep-metadata` | Off | Keep macOS metadata entries instead of removing them. |
+| `--symlinks <skip\|deref\|error>` | `skip` | Symlink handling policy. |
+| `--dry-run` | Off | Print the plan and diagnostics without writing a ZIP file. |
+| `--strict` | Off | Treat warnings as failure (exit code `2`). |
+| `--force` | Off | Overwrite an existing output file. |
+| `--json` | Off | Emit JSON output. |
 
 ### `winz check`
 
@@ -173,52 +183,52 @@ winz fix <INPUT.zip> [OPTIONS]
 winz check <TARGET> [OPTIONS]
 ```
 
-`<TARGET>`에는 ZIP 파일과 로컬 디렉터리 모두 전달할 수 있습니다.
+`<TARGET>` accepts either a ZIP archive or a local directory.
 
-| 옵션 | 기본값 | 설명 |
+| Option | Default | Description |
 |---|---|---|
-| `--encoding <utf8\|cp949>` | `utf8` | 검증 기준이 되는 대상 파일명 인코딩을 지정합니다. |
-| `--strict` | 꺼짐 | 경고가 있으면 실패(종료 코드 `2`)로 처리합니다. |
-| `--json` | 꺼짐 | 진단 결과를 JSON 형식으로 출력합니다. |
+| `--encoding <utf8\|cp949>` | `utf8` | Target encoding to validate against. |
+| `--strict` | Off | Treat warnings as failure (exit code `2`). |
+| `--json` | Off | Emit JSON output. |
 
-### 기본 제외 대상 (macOS 메타데이터)
+### Excluded macOS metadata
 
-`--keep-metadata`를 지정하지 않으면 아래 표의 항목을 자동으로 제외합니다. Windows 메타데이터인 `Thumbs.db`와 `desktop.ini`는 기본 제외 대상에 포함하지 않습니다.
+Unless you pass `--keep-metadata`, `winz` excludes the entries listed below. Windows metadata files (`Thumbs.db` and `desktop.ini`) are preserved by default.
 
-| 판별 기준 | 제외 대상 |
+| Match rule | Excluded entries |
 |---|---|
-| 파일명 일치 | `.DS_Store`, `.VolumeIcon.icns`, `.apdisk`, `Icon\r` |
-| 파일명 접두사 | `._*` (AppleDouble) |
-| 디렉터리 세그먼트 | `__MACOSX`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` |
+| Exact filename | `.DS_Store`, `.VolumeIcon.icns`, `.apdisk`, `Icon\r` |
+| Filename prefix | `._*` (AppleDouble) |
+| Directory segment | `__MACOSX`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems` |
 
-### 기본 안전 및 호환성 검사 규칙
+### Compatibility checks and severity
 
-`winz`는 Windows 압축 해제 실패를 막기 위해 아래 기준에 따라 오류와 경고를 구분합니다.
+`winz` classifies compatibility checks into errors and warnings.
 
-| 심각도 | 검사 항목 |
+| Severity | Checked conditions |
 |---|---|
-| 오류 (즉시 중단) | Windows 금지 문자(`<`, `>`, `:`, `"`, `\`, `|`, `?`, `*`, 제어 문자 `0x00`~`0x1F`), Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1`~`COM9`, `LPT1`~`LPT9`, 확장자가 붙은 형태 포함), 세그먼트 끝 공백이나 마침표, 절대 경로나 `..` 경로 탈출(Zip Slip), NTFS 대소문자 충돌, NFC 정규화 후 중복 경로, `Store`와 `Deflate` 외의 압축 방식, 암호화된 엔트리, CP949 변환 불가 문자 |
-| 경고 (`--strict` 시 실패) | 260자 이상의 경로 길이(`MAX_PATH`), 심볼릭 링크(`--symlinks skip` 기본값), `check` 모드에서 발견된 macOS 메타데이터 및 `0x7075` Extra Field 불일치 |
+| Error (aborts) | Windows forbidden characters (`<`, `>`, `:`, `"`, `\`, `\|`, `?`, `*`, control characters `0x00` to `0x1F`), Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, including names with extensions), trailing space or dot in any path segment, absolute paths or `..` traversal (Zip Slip), NTFS case-insensitive collisions, duplicate paths after NFC normalization, compression methods other than `Store` and `Deflate`, encrypted entries, and characters that cannot be encoded in CP949 |
+| Warning (fails with `--strict`) | Paths of 260 characters or longer (`MAX_PATH`), symlinks under default `--symlinks skip`, macOS metadata entries in `check` mode, and `0x7075` extra field mismatches in `check` mode |
 
-### 종료 코드
+### Exit codes
 
-| 종료 코드 | 의미 |
+| Code | Meaning |
 |---|---|
-| `0` | 정상 완료 또는 호환성 검사 통과 |
-| `1` | 호환성 오류, I/O 오류 또는 실행 실패 |
-| `2` | 오류는 없으나 경고가 존재하며 `--strict`가 활성화된 경우 |
-| `64` | 잘못된 CLI 인자 또는 사용법 오류 |
+| `0` | Success or compatibility check passed |
+| `1` | Compatibility error, I/O error, or execution failure |
+| `2` | No errors, but warnings are present and `--strict` is set |
+| `64` | Invalid CLI arguments or usage error |
 
-## 제한 사항
+## Limitations
 
-현재 버전(`0.1.0`)에는 다음 두 가지 제한이 있습니다.
+Version `0.1.0` has two known limitations.
 
-- 암호화된 ZIP 파일의 생성과 변환은 지원하지 않으며, 입력 ZIP에 암호화된 엔트리가 있으면 오류로 중단합니다.
-- 단일 파일 크기가 4 GiB 이상인 항목은 아직 지원하지 않으며 명시적 오류를 반환합니다. 아카이브 전체 크기가 4 GiB를 넘거나 엔트리 수가 65,535개를 넘는 경우에는 Central Directory와 EOCD에 ZIP64 형식을 기록합니다.
+- Encrypted ZIP creation and conversion are not supported. `winz` aborts with an error if an input archive contains encrypted entries.
+- Single files of 4 GiB or larger are not supported yet and return an explicit error. Archives whose total size exceeds 4 GiB or whose entry count exceeds 65,535 write ZIP64 records in the Central Directory and EOCD.
 
-## 개발 및 설계 문서
+## Development and design docs
 
-로컬에서 포맷, 린트, 전체 테스트를 검증하려면 저장소 루트에서 아래 명령어를 실행합니다.
+Run formatting, lint, and test checks from the repository root.
 
 ```bash
 cargo fmt --check
@@ -226,7 +236,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-내부 아키텍처와 개발 규칙은 아래 문서를 참고하십시오.
+See these documents for architecture and repository conventions (written in Korean).
 
-- [아키텍처 및 CLI 명세](doc/architecture.md)
-- [저장소 개발 가이드](AGENTS.md)
+- [Architecture and CLI specification](doc/architecture.md)
+- [Repository development guide](AGENTS.md)
