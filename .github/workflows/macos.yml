@@ -1,0 +1,58 @@
+name: macOS Real ditto Verification
+
+on:
+  push:
+    branches:
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-macos:
+    name: Test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run test suite
+        run: cargo test
+
+  macos-fixtures:
+    name: Build real macOS ditto fixtures
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release
+      - name: Generate real macOS ditto ZIP fixtures
+        run: bash scripts/ci/generate_macos_fixtures.sh target/release/winz ci-artifacts
+      - name: Upload macOS ZIP fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-ditto-fixtures
+          path: ci-artifacts
+          retention-days: 7
+
+  windows-extract-macos:
+    name: Verify real ditto fix on Windows
+    runs-on: windows-latest
+    needs: macos-fixtures
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download macOS ZIP fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-ditto-fixtures
+          path: ci-artifacts
+      - name: Extract and verify on Windows NTFS
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/ci/verify_windows_extract.ps1 -ArtifactsDir ci-artifacts
