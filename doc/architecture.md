@@ -172,5 +172,5 @@ winz check <TARGET> [OPTIONS]
 - `walkdir`, `globset`: 로컬 디렉터리 탐색(`FsSource`) 및 `--exclude` 글롭 매칭(`GlobExcludeMatcher`)
 
 ### Phase 3 (완료): 실환경 검증
-- 로컬 바이너리 헤더 검증 테스트(GPBF bit 11, 원시 파일명 바이트, `0x7075` 부재, 메타데이터 부재, 실제 macOS `ditto` 복구 및 `unzip`/Python `zipfile` 교차 검증)
-- GitHub Actions `windows-latest`에서 PowerShell `Expand-Archive`, .NET `System.IO.Compression.ZipFile`(UTF-8 및 CP949), 7-Zip으로 실제 NTFS 압축 해제 후 NFC 파일명과 SHA-256 해시 일치 확인 (`.github/workflows/ci.yml`, `.github/workflows/macos.yml`)
+- 로컬 macOS 실환경 검증 (`scripts/verify_macos.sh`): `cargo fmt`/`clippy`/`test`, 실제 `/usr/bin/ditto` 압축본 복구, GPBF bit 11 및 CP949 원시 바이트, `0x7075` 부재, 메타데이터 제거, `/usr/bin/unzip -t` 및 Python `zipfile` SHA-256 교차 검증
+- GitHub Actions `ubuntu-latest` 및 `windows-latest` CI (`.github/workflows/ci.yml`): PowerShell `Expand-Archive`, .NET `System.IO.Compression.ZipFile`(UTF-8 및 CP949), 7-Zip으로 실제 NTFS 압축 해제 후 NFC 파일명과 SHA-256 해시 일치 확인

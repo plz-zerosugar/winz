@@ -29,6 +29,7 @@
 ```bash
 cargo test
 cargo run -- --help
+./scripts/verify_macos.sh  # macOS 실환경 ditto·인코딩·SHA-256 로컬 검증
 ```
 
 - 테스트는 내부 구현 세부사항이 아니라 사용자가 관찰하는 동작(반환된 `ArchivePlan`, `IssueCode`, 종료 코드, 실제 생성된 ZIP 바이트)을 검증합니다.
