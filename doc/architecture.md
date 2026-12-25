@@ -29,21 +29,21 @@
 ### 데이터 흐름
 
 ```text
-[CLI Shell: src/cli.rs]
+[CLI Shell: src/cli/]
    │  CLI 인자 파싱 -> Command + Policy
    ▼
 [Source Adapter: src/adapters/]
    │  FsSource / ZipSource -> Vec<RawEntry>
    ▼
 [Pure Domain: src/domain/]
-   │  plan_entries(&[RawEntry], &Policy, PlanMode, &PathNormalizer, &FilenameEncoder)
+   │  plan_entries(&[RawEntry], &Policy, PlanMode, &DomainServices)
    │   ├─ 1. macOS 메타데이터 판별 (Transform: 제외 / Check: 경고 보고)
-   │   ├─ 2. 심볼릭 링크 정책 적용 (기본: SkipWarn)
+   │   ├─ 2. 심볼릭 링크 정책 적용 (Transform 기본: SkipWarn / Check: 경고 후 후속 검사 유지)
    │   ├─ 3. 압축 방식·암호화 호환성 검사 (Store/Deflate 외 오류)
-   │   ├─ 4. 경로 디코딩 + NFC 정규화 + 0x7075 불일치 검사
+   │   ├─ 4. 경로 디코딩 + NFC 정규화 + 0x7075 불일치 검사 (Check + CP949: 원시 바이트·bit 11 검증)
    │   ├─ 5. NormalizedPath 생성 (Zip Slip, 절대 경로, 제어 문자 차단)
    │   ├─ 6. Windows 경로 규칙 검사 (금지 문자, 예약 이름, 후행 공백/점, 경로 길이)
-   │   ├─ 7. 정규화 후 중복 및 NTFS 대소문자 충돌 감지 (기본: 오류 중단)
+   │   ├─ 7. 정규화 후 중복, NTFS 대소문자 충돌, 파일-암묵적 상위 디렉터리 충돌 감지
    │   └─ 8. 대상 인코딩 변환 가능성 확인 (UTF-8 bit 11 또는 CP949; 불가 시 오류 중단)
    ▼
 ArchivePlan { entries: Vec<PlannedEntry>, skipped: Vec<SkippedEntry>, issues: Vec<Issue> }
@@ -60,20 +60,26 @@ ArchivePlan { entries: Vec<PlannedEntry>, skipped: Vec<SkippedEntry>, issues: Ve
 src/
 ├── main.rs              # 프로세스 진입점, 종료 코드 반환
 ├── lib.rs               # 라이브러리 루트
-├── cli.rs               # CLI 인자 파싱, Command 열거형, 출력 포맷터, ExitCode 매핑
+├── cli/
+│   ├── mod.rs           # CLI 공개 인터페이스 및 종료 코드 상수
+│   ├── args.rs          # CLI 인자 파싱, Command/TransformOptions, 도움말 텍스트
+│   ├── report.rs        # 텍스트 및 JSON 진단 보고서 포맷터
+│   └── run.rs           # 명령 실행 흐름, 공통 plan_and_report, ExitStatus -> 종료 코드 매핑
 ├── domain/
 │   ├── mod.rs
 │   ├── entry.rs         # RawEntry, RawPath, EntryKind, CompressionMethod
 │   ├── issue.rs         # Severity, IssueCode, Issue
 │   ├── path.rs          # NormalizedPath, Windows 규칙 및 macOS 메타데이터 판별
 │   ├── policy.rs        # Policy, PlanMode, TargetEncoding, SymlinkPolicy, CollisionPolicy, UnencodablePolicy
-│   ├── ports.rs         # PathNormalizer, FilenameEncoder 순수 트레이트
+│   ├── ports.rs         # PathNormalizer, FilenameEncoder, FilenameDecoder, ExcludeMatcher, DomainServices
 │   └── plan.rs          # ArchivePlan, PlannedEntry, SkippedEntry, SkipReason, plan_entries()
 └── adapters/
-    ├── mod.rs           # ArchiveSource, ArchiveWriter 경계 트레이트
-    ├── fs_source.rs     # 로컬 파일시스템 어댑터 (Phase 2 구현 예정)
-    ├── zip_source.rs    # 기존 ZIP 판독 어댑터 (Phase 2 구현 예정)
-    └── zip_writer.rs    # Windows 호환 ZIP 작성기 (Phase 2 구현 예정)
+    ├── mod.rs           # ArchiveSource, ArchiveWriter, EntryMetadata, AdapterError
+    ├── codec.rs         # UnicodeNfcNormalizer, WindowsFilenameCodec, GlobExcludeMatcher
+    ├── zip_format.rs    # ZIP 시그니처, 플래그, MS-DOS 날짜·시간 변환 유틸리티
+    ├── fs_source.rs     # 로컬 파일시스템 탐색 어댑터 (walkdir)
+    ├── zip_source.rs    # 기존 ZIP 판독 및 CRC32 검증 스트리밍 어댑터 (flate2, crc32fast)
+    └── zip_writer.rs    # Windows 호환 ZIP 바이트 수준 작성기 (원자적 임시 파일 교체)
 ```
 
 ### 핵심 도메인 타입
@@ -86,6 +92,7 @@ src/
   - `ZipBytes { raw_bytes: Vec<u8>, utf8_flag: bool, unicode_extra_path: Option<String> }`: 기존 ZIP 헤더에서 읽은 원시 바이트와 플래그
 - **`Policy`** (확정 기본값):
   - `target_encoding: TargetEncoding::Utf8` (GPBF bit 11 설정)
+  - `source_encoding: SourceEncoding::Auto` (`winz fix --from-encoding` 입력 판별 기준, 구현 검토 단계에서 수용)
   - `exclude_macos_metadata: true`
   - `extra_excludes: Vec<String>`
   - `symlink_policy: SymlinkPolicy::SkipWarn`
@@ -155,16 +162,15 @@ winz check <TARGET> [OPTIONS]
 
 ## 5. 단계별 구현 계획 및 의존성 전략
 
-### Phase 1 (현재 골격): `std` 전용 순수 도메인 및 CLI 계약
-- 외부 크레이트 없이 즉시 컴파일·테스트 가능한 상태로 `src/domain/`, `src/adapters/`, `src/cli.rs` 골격과 핵심 규칙(메타데이터 판별, Windows 경로 규칙, 충돌 감지, `plan_entries`, CLI 파서/종료 코드)을 구축합니다.
+### Phase 1 (완료): `std` 전용 순수 도메인 및 CLI 계약
+- 외부 크레이트 없이 즉시 컴파일·테스트 가능한 상태로 `src/domain/`, `src/adapters/`, `src/cli.rs` 골격과 핵심 규칙(메타데이터 판별, Windows 경로 규칙, 충돌 감지, `plan_entries`, CLI 파서/종료 코드)을 구축했습니다.
 
-### Phase 2 (실기능 구현): 검증된 외부 크레이트 연동
-- `unicode-normalization`: 전체 Unicode NFC 정규화 (`PathNormalizer` 구현체 교체)
-- `encoding_rs`: CP949 인코딩·디코딩 (`FilenameEncoder` 구현체 교체)
-- `zip`: 스트리밍 ZIP 읽기/쓰기, GPBF bit 11 및 Extra Field(`0x7075` 제거/재작성) 정밀 제어
-- `walkdir`, `globset`: 로컬 디렉터리 탐색 및 `--exclude` 글롭 매칭
-- `clap`, `serde`, `serde_json`: CLI 자동 완성/도움말 고도화 및 구조화 JSON 직렬화
+### Phase 2 (완료): 실기능 I/O 및 외부 크레이트 연동
+- `unicode-normalization`: 전체 Unicode NFC 정규화 (`UnicodeNfcNormalizer`)
+- `encoding_rs`: CP949(EUC-KR/UHC) 및 UTF-8 인코딩·디코딩 (`WindowsFilenameCodec`)
+- `flate2` + `crc32fast`: 직접 바이트 수준 ZIP 헤더 제어(GPBF bit 11, `0x7075` 제거, ZIP64, Data Descriptor 판독, CRC32 무결성 검증, 원자적 임시 파일 교체)
+- `walkdir`, `globset`: 로컬 디렉터리 탐색(`FsSource`) 및 `--exclude` 글롭 매칭(`GlobExcludeMatcher`)
 
-### Phase 3 (실환경 검증)
-- 로컬 바이너리 헤더 검증 테스트(GPBF bit 11, 원시 파일명 바이트, `0x7075` 부재, 메타데이터 부재)
-- GitHub Actions `windows-latest`에서 PowerShell `Expand-Archive` 및 .NET `ZipFile`로 실제 압축 해제 후 한글 파일명과 SHA-256 해시 일치 확인
+### Phase 3 (완료): 실환경 검증
+- 로컬 macOS 실환경 검증 (`scripts/verify_macos.sh`): `cargo fmt`/`clippy`/`test`, 실제 `/usr/bin/ditto` 압축본 복구, GPBF bit 11 및 CP949 원시 바이트, `0x7075` 부재, 메타데이터 제거, `/usr/bin/unzip -t` 및 Python `zipfile` SHA-256 교차 검증
+- GitHub Actions `ubuntu-latest` 및 `windows-latest` CI (`.github/workflows/ci.yml`): PowerShell `Expand-Archive`, .NET `System.IO.Compression.ZipFile`(UTF-8 및 CP949), 7-Zip으로 실제 NTFS 압축 해제 후 NFC 파일명과 SHA-256 해시 일치 확인

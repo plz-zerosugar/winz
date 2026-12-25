@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run test suite
+        run: cargo test
+
+  build-fixtures:
+    name: Build ZIP fixtures (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release
+      - name: Generate NFD and macOS-style ZIP fixtures
+        run: bash scripts/ci/generate_unix_fixtures.sh target/release/winz ci-artifacts
+      - name: Upload ZIP fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: winz-ci-fixtures
+          path: ci-artifacts
+          retention-days: 7
+
+  windows-extract:
+    name: Verify extraction on Windows
+    runs-on: windows-latest
+    needs: build-fixtures
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download ZIP fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: winz-ci-fixtures
+          path: ci-artifacts
+      - name: Extract and verify on Windows NTFS
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/ci/verify_windows_extract.ps1 -ArtifactsDir ci-artifacts
