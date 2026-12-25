@@ -63,16 +63,19 @@ fn parses_pack_options() {
         opts.inputs,
         vec![PathBuf::from("dir1"), PathBuf::from("file2.txt")]
     );
-    assert_eq!(opts.output, Some(PathBuf::from("out.zip")));
-    assert_eq!(opts.level, 9);
-    assert!(opts.dry_run);
-    assert!(opts.force);
-    assert!(opts.json);
-    assert_eq!(opts.policy.target_encoding, TargetEncoding::Cp949);
-    assert!(!opts.policy.exclude_macos_metadata);
-    assert_eq!(opts.policy.extra_excludes, vec!["*.log", "tmp"]);
-    assert_eq!(opts.policy.symlink_policy, SymlinkPolicy::Dereference);
-    assert!(opts.policy.strict);
+    assert_eq!(opts.transform.output, Some(PathBuf::from("out.zip")));
+    assert_eq!(opts.transform.level, 9);
+    assert!(opts.transform.dry_run);
+    assert!(opts.transform.force);
+    assert!(opts.transform.json);
+    assert_eq!(opts.transform.policy.target_encoding, TargetEncoding::Cp949);
+    assert!(!opts.transform.policy.exclude_macos_metadata);
+    assert_eq!(opts.transform.policy.extra_excludes, vec!["*.log", "tmp"]);
+    assert_eq!(
+        opts.transform.policy.symlink_policy,
+        SymlinkPolicy::Dereference
+    );
+    assert!(opts.transform.policy.strict);
 }
 
 #[test]
@@ -99,16 +102,25 @@ fn parses_fix_and_check_options() {
         panic!("expected Command::Fix");
     };
     assert_eq!(fix_opts.input, PathBuf::from("input.zip"));
-    assert_eq!(fix_opts.output, Some(PathBuf::from("fixed.zip")));
-    assert_eq!(fix_opts.level, 0);
-    assert_eq!(fix_opts.policy.source_encoding, SourceEncoding::Cp949);
-    assert_eq!(fix_opts.policy.target_encoding, TargetEncoding::Utf8);
-    assert!(!fix_opts.policy.exclude_macos_metadata);
-    assert_eq!(fix_opts.policy.symlink_policy, SymlinkPolicy::Error);
-    assert!(fix_opts.dry_run);
-    assert!(fix_opts.policy.strict);
-    assert!(fix_opts.force);
-    assert!(fix_opts.json);
+    assert_eq!(fix_opts.transform.output, Some(PathBuf::from("fixed.zip")));
+    assert_eq!(fix_opts.transform.level, 0);
+    assert_eq!(
+        fix_opts.transform.policy.source_encoding,
+        SourceEncoding::Cp949
+    );
+    assert_eq!(
+        fix_opts.transform.policy.target_encoding,
+        TargetEncoding::Utf8
+    );
+    assert!(!fix_opts.transform.policy.exclude_macos_metadata);
+    assert_eq!(
+        fix_opts.transform.policy.symlink_policy,
+        SymlinkPolicy::Error
+    );
+    assert!(fix_opts.transform.dry_run);
+    assert!(fix_opts.transform.policy.strict);
+    assert!(fix_opts.transform.force);
+    assert!(fix_opts.transform.json);
 
     let check_cmd = parse_args([
         "check",

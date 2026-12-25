@@ -10,6 +10,10 @@ pub const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
 
 pub const EXTRA_ID_ZIP64: u16 = 0x0001;
 pub const EXTRA_ID_UNICODE_PATH: u16 = 0x7075;
+pub const UNICODE_PATH_VERSION: u8 = 1;
+
+pub const HOST_OS_UNIX: u16 = 3;
+pub const HOST_OS_MACOS_DARWIN: u16 = 19;
 
 pub const GPBF_ENCRYPTED: u16 = 0x0001;
 pub const GPBF_DATA_DESCRIPTOR: u16 = 0x0008;

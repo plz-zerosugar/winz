@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use crate::domain::entry::{CompressionMethod, EntryKind, RawEntry, RawPath};
 use crate::domain::issue::{Issue, IssueCode, Severity};
 use crate::domain::path::{NormalizedPath, is_macos_metadata_path, validate_windows_path};
-use crate::domain::policy::{PlanMode, Policy, SymlinkPolicy, TargetEncoding};
-use crate::domain::ports::{DomainServices, EncodedFilename};
+use crate::domain::policy::{PlanMode, Policy, SourceEncoding, SymlinkPolicy, TargetEncoding};
+use crate::domain::ports::{DecodeError, DomainServices, EncodedFilename};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
@@ -37,16 +37,6 @@ pub enum ExitStatus {
     StrictWarning,
 }
 
-impl ExitStatus {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::Ok => 0,
-            Self::Error => 1,
-            Self::StrictWarning => 2,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArchivePlan {
     pub entries: Vec<PlannedEntry>,
@@ -76,10 +66,72 @@ impl ArchivePlan {
             ExitStatus::Ok
         }
     }
+}
 
-    pub fn exit_code(&self, strict: bool) -> u8 {
-        self.exit_status(strict).as_u8()
+enum PreparedPath<'a> {
+    Text(&'a str),
+    Zip {
+        raw_bytes: &'a [u8],
+        utf8_flag: bool,
+        unicode_extra_path: Option<&'a str>,
+        decoded: Result<String, DecodeError>,
+    },
+}
+
+impl<'a> PreparedPath<'a> {
+    fn from_raw(
+        raw_path: &'a RawPath,
+        policy: &Policy,
+        mode: PlanMode,
+        services: &DomainServices<'_>,
+    ) -> Self {
+        match raw_path {
+            RawPath::Text(text) => Self::Text(text.as_str()),
+            RawPath::ZipBytes {
+                raw_bytes,
+                utf8_flag,
+                unicode_extra_path,
+            } => {
+                let source_encoding = if mode == PlanMode::Check
+                    && policy.target_encoding == TargetEncoding::Cp949
+                    && !*utf8_flag
+                {
+                    SourceEncoding::Cp949
+                } else {
+                    policy.source_encoding
+                };
+                let decoded = services
+                    .decoder
+                    .decode(raw_bytes, *utf8_flag, source_encoding);
+                Self::Zip {
+                    raw_bytes: raw_bytes.as_slice(),
+                    utf8_flag: *utf8_flag,
+                    unicode_extra_path: unicode_extra_path.as_deref(),
+                    decoded,
+                }
+            }
+        }
     }
+
+    fn preliminary(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::Zip {
+                decoded: Ok(text), ..
+            } => Cow::Borrowed(text.as_str()),
+            Self::Zip { raw_bytes, .. } => String::from_utf8_lossy(raw_bytes),
+        }
+    }
+}
+
+struct SeenEntry {
+    path: String,
+    kind: EntryKind,
+}
+
+struct ImplicitDir {
+    exact_prefix: String,
+    descendant: String,
 }
 
 pub fn plan_entries(
@@ -89,28 +141,12 @@ pub fn plan_entries(
     services: &DomainServices<'_>,
 ) -> ArchivePlan {
     let mut plan = ArchivePlan::default();
-    let mut exact_paths: HashMap<String, usize> = HashMap::new();
-    let mut folded_paths: HashMap<String, String> = HashMap::new();
+    let mut seen_entries: HashMap<String, SeenEntry> = HashMap::new();
+    let mut implicit_dirs: HashMap<String, ImplicitDir> = HashMap::new();
 
     for (source_index, entry) in raw_entries.iter().enumerate() {
-        let decoded_zip = match &entry.path {
-            RawPath::Text(_) => None,
-            RawPath::ZipBytes {
-                raw_bytes,
-                utf8_flag,
-                ..
-            } => Some(
-                services
-                    .decoder
-                    .decode(raw_bytes, *utf8_flag, policy.source_encoding),
-            ),
-        };
-
-        let preliminary_path: Cow<'_, str> = match (&entry.path, &decoded_zip) {
-            (RawPath::Text(text), _) => Cow::Borrowed(text.as_str()),
-            (_, Some(Ok(decoded))) => Cow::Borrowed(decoded.as_str()),
-            (RawPath::ZipBytes { raw_bytes, .. }, _) => String::from_utf8_lossy(raw_bytes),
-        };
+        let prepared = PreparedPath::from_raw(&entry.path, policy, mode, services);
+        let preliminary_path = prepared.preliminary();
 
         if is_macos_metadata_path(&preliminary_path) {
             match mode {
@@ -133,7 +169,7 @@ pub fn plan_entries(
             }
         }
 
-        if mode == PlanMode::Transform && is_user_excluded(&preliminary_path, policy, services) {
+        if mode == PlanMode::Transform && is_user_excluded(&preliminary_path, services) {
             plan.skipped.push(SkippedEntry {
                 source_index,
                 original_path: preliminary_path.into_owned(),
@@ -142,9 +178,10 @@ pub fn plan_entries(
             continue;
         }
 
-        let planned_kind = if matches!(entry.kind, EntryKind::Symlink { .. }) {
-            match policy.symlink_policy {
-                SymlinkPolicy::SkipWarn => {
+        let mut entry_has_error = false;
+        let planned_kind = if entry.kind == EntryKind::Symlink {
+            match (mode, policy.symlink_policy) {
+                (PlanMode::Transform, SymlinkPolicy::SkipWarn) => {
                     plan.issues.push(Issue::warning(
                         IssueCode::SymlinkEncountered,
                         preliminary_path.as_ref(),
@@ -157,8 +194,16 @@ pub fn plan_entries(
                     });
                     continue;
                 }
-                SymlinkPolicy::Dereference => EntryKind::File,
-                SymlinkPolicy::Error => {
+                (PlanMode::Check, SymlinkPolicy::SkipWarn) => {
+                    plan.issues.push(Issue::warning(
+                        IssueCode::SymlinkEncountered,
+                        preliminary_path.as_ref(),
+                        "symlink entry found",
+                    ));
+                    EntryKind::Symlink
+                }
+                (_, SymlinkPolicy::Dereference) => EntryKind::File,
+                (PlanMode::Transform, SymlinkPolicy::Error) => {
                     plan.issues.push(Issue::error(
                         IssueCode::SymlinkEncountered,
                         preliminary_path.as_ref(),
@@ -166,12 +211,19 @@ pub fn plan_entries(
                     ));
                     continue;
                 }
+                (PlanMode::Check, SymlinkPolicy::Error) => {
+                    plan.issues.push(Issue::error(
+                        IssueCode::SymlinkEncountered,
+                        preliminary_path.as_ref(),
+                        "symlink entry is disallowed by policy",
+                    ));
+                    entry_has_error = true;
+                    EntryKind::Symlink
+                }
             }
         } else {
-            entry.kind.clone()
+            entry.kind
         };
-
-        let mut entry_has_error = false;
 
         if entry.encrypted {
             plan.issues.push(Issue::error(
@@ -191,44 +243,56 @@ pub fn plan_entries(
             entry_has_error = true;
         }
 
-        let decoded = match (&entry.path, &decoded_zip) {
-            (RawPath::Text(text), _) => text.clone(),
-            (
-                RawPath::ZipBytes {
-                    raw_bytes,
-                    utf8_flag,
-                    unicode_extra_path,
-                },
-                Some(decode_result),
-            ) => {
-                if mode == PlanMode::Check
-                    && !*utf8_flag
-                    && !raw_bytes.is_ascii()
-                    && policy.target_encoding == TargetEncoding::Utf8
-                {
-                    plan.issues.push(Issue::error(
-                        IssueCode::MissingUtf8Flag,
-                        preliminary_path.as_ref(),
-                        "non-ASCII ZIP entry is missing the UTF-8 flag (GPBF bit 11)",
-                    ));
-                    entry_has_error = true;
-                }
-
-                let decoded_header = match decode_result {
-                    Ok(valid) => valid.clone(),
-                    Err(err) => {
+        let mut cp949_flag_error = false;
+        let decoded = match prepared {
+            PreparedPath::Text(text) => text.to_owned(),
+            PreparedPath::Zip {
+                raw_bytes,
+                utf8_flag,
+                unicode_extra_path,
+                decoded,
+            } => {
+                if mode == PlanMode::Check && !raw_bytes.is_ascii() {
+                    let display_path = match &decoded {
+                        Ok(valid) => Cow::Borrowed(valid.as_str()),
+                        Err(_) => String::from_utf8_lossy(raw_bytes),
+                    };
+                    if policy.target_encoding == TargetEncoding::Utf8 && !utf8_flag {
+                        plan.issues.push(Issue::error(
+                            IssueCode::MissingUtf8Flag,
+                            display_path.as_ref(),
+                            "non-ASCII ZIP entry is missing the UTF-8 flag (GPBF bit 11)",
+                        ));
+                        entry_has_error = true;
+                    } else if policy.target_encoding == TargetEncoding::Cp949 && utf8_flag {
                         plan.issues.push(Issue::error(
                             IssueCode::InvalidEncoding,
-                            preliminary_path.as_ref(),
-                            err.to_string(),
+                            display_path.as_ref(),
+                            "non-ASCII ZIP entry sets UTF-8 flag (GPBF bit 11) instead of CP949",
                         ));
+                        entry_has_error = true;
+                        cp949_flag_error = true;
+                    }
+                }
+
+                let decoded_header = match decoded {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        if !cp949_flag_error {
+                            let lossy = String::from_utf8_lossy(raw_bytes);
+                            plan.issues.push(Issue::error(
+                                IssueCode::InvalidEncoding,
+                                lossy.as_ref(),
+                                err.to_string(),
+                            ));
+                        }
                         continue;
                     }
                 };
 
                 if mode == PlanMode::Check
                     && let Some(extra_path) = unicode_extra_path
-                    && extra_path != &decoded_header
+                    && extra_path != decoded_header
                 {
                     plan.issues.push(Issue::warning(
                         IssueCode::UnicodeExtraMismatch,
@@ -239,7 +303,6 @@ pub fn plan_entries(
 
                 decoded_header
             }
-            (RawPath::ZipBytes { .. }, None) => unreachable!(),
         };
 
         let normalized_str = services.normalizer.normalize(&decoded);
@@ -252,7 +315,7 @@ pub fn plan_entries(
             entry_has_error = true;
         }
 
-        let candidate = strip_directory_trailing_slash(&normalized_str, &planned_kind);
+        let candidate = strip_directory_trailing_slash(&normalized_str, planned_kind);
         let normalized_path = match NormalizedPath::parse(candidate) {
             Ok(path) => path,
             Err(err) => {
@@ -274,25 +337,14 @@ pub fn plan_entries(
         }
         plan.issues.extend(windows_issues);
 
-        let exact_key = normalized_path.as_str();
-        let folded_key = normalized_path.case_folded_key();
-        if exact_paths.contains_key(exact_key) {
-            plan.issues.push(Issue::error(
-                IssueCode::NormalizedPathCollision,
-                exact_key,
-                "duplicate path after normalization",
-            ));
+        if record_path_collisions(
+            &normalized_path,
+            planned_kind,
+            &mut seen_entries,
+            &mut implicit_dirs,
+            &mut plan.issues,
+        ) {
             entry_has_error = true;
-        } else if let Some(existing) = folded_paths.get(&folded_key) {
-            plan.issues.push(Issue::error(
-                IssueCode::CaseInsensitiveCollision,
-                exact_key,
-                format!("case-insensitive path collision with '{existing}'"),
-            ));
-            entry_has_error = true;
-        } else {
-            exact_paths.insert(exact_key.to_owned(), source_index);
-            folded_paths.insert(folded_key, exact_key.to_owned());
         }
 
         match services
@@ -300,6 +352,26 @@ pub fn plan_entries(
             .encode(&normalized_path, policy.target_encoding)
         {
             Ok(encoded) => {
+                if mode == PlanMode::Check
+                    && policy.target_encoding == TargetEncoding::Cp949
+                    && !cp949_flag_error
+                    && let RawPath::ZipBytes { raw_bytes, .. } = &entry.path
+                {
+                    let header_bytes = if planned_kind == EntryKind::Directory {
+                        raw_bytes.strip_suffix(b"/").unwrap_or(raw_bytes.as_slice())
+                    } else {
+                        raw_bytes.as_slice()
+                    };
+                    if header_bytes != encoded.bytes.as_slice() {
+                        plan.issues.push(Issue::error(
+                            IssueCode::InvalidEncoding,
+                            normalized_path.as_str(),
+                            "ZIP header filename bytes do not match CP949 encoding",
+                        ));
+                        entry_has_error = true;
+                    }
+                }
+
                 if !entry_has_error {
                     plan.entries.push(PlannedEntry {
                         source_index,
@@ -323,72 +395,114 @@ pub fn plan_entries(
     plan
 }
 
-fn is_user_excluded(path: &str, policy: &Policy, services: &DomainServices<'_>) -> bool {
-    if let Some(matcher) = services.excludes {
-        if matcher.is_excluded(path) {
-            return true;
+fn record_path_collisions(
+    normalized_path: &NormalizedPath,
+    kind: EntryKind,
+    seen_entries: &mut HashMap<String, SeenEntry>,
+    implicit_dirs: &mut HashMap<String, ImplicitDir>,
+    issues: &mut Vec<Issue>,
+) -> bool {
+    let mut collided = false;
+    let exact_key = normalized_path.as_str();
+    let folded_key = normalized_path.case_folded_key();
+
+    if let Some(existing) = seen_entries.get(&folded_key) {
+        if existing.path == exact_key {
+            issues.push(Issue::error(
+                IssueCode::NormalizedPathCollision,
+                exact_key,
+                "duplicate path after normalization",
+            ));
+        } else {
+            issues.push(Issue::error(
+                IssueCode::CaseInsensitiveCollision,
+                exact_key,
+                format!("case-insensitive path collision with '{}'", existing.path),
+            ));
         }
-        let normalized = services.normalizer.normalize(path);
-        normalized != path && matcher.is_excluded(&normalized)
-    } else if policy.extra_excludes.is_empty() {
-        false
-    } else if matches_any_exclude(path, &policy.extra_excludes) {
-        true
-    } else {
-        let normalized = services.normalizer.normalize(path);
-        normalized != path && matches_any_exclude(&normalized, &policy.extra_excludes)
+        collided = true;
     }
+
+    if kind != EntryKind::Directory
+        && let Some(dir) = implicit_dirs.get(&folded_key)
+    {
+        if dir.exact_prefix == exact_key {
+            issues.push(Issue::error(
+                IssueCode::NormalizedPathCollision,
+                exact_key,
+                format!(
+                    "file path collides with parent directory of '{}'",
+                    dir.descendant
+                ),
+            ));
+        } else {
+            issues.push(Issue::error(
+                IssueCode::CaseInsensitiveCollision,
+                exact_key,
+                format!(
+                    "file path collides case-insensitively with parent directory of '{}'",
+                    dir.descendant
+                ),
+            ));
+        }
+        collided = true;
+    }
+
+    for prefix in normalized_path.parent_prefixes() {
+        let folded_prefix = prefix.to_lowercase();
+        if let Some(existing) = seen_entries.get(&folded_prefix)
+            && existing.kind != EntryKind::Directory
+        {
+            if existing.path == prefix {
+                issues.push(Issue::error(
+                    IssueCode::NormalizedPathCollision,
+                    exact_key,
+                    format!(
+                        "parent directory '{prefix}' collides with file '{}'",
+                        existing.path
+                    ),
+                ));
+            } else {
+                issues.push(Issue::error(
+                    IssueCode::CaseInsensitiveCollision,
+                    exact_key,
+                    format!(
+                        "parent directory '{prefix}' collides case-insensitively with file '{}'",
+                        existing.path
+                    ),
+                ));
+            }
+            collided = true;
+        }
+
+        implicit_dirs
+            .entry(folded_prefix)
+            .or_insert_with(|| ImplicitDir {
+                exact_prefix: prefix.to_owned(),
+                descendant: exact_key.to_owned(),
+            });
+    }
+
+    seen_entries.entry(folded_key).or_insert_with(|| SeenEntry {
+        path: exact_key.to_owned(),
+        kind,
+    });
+
+    collided
 }
 
-fn strip_directory_trailing_slash<'a>(path: &'a str, kind: &EntryKind) -> &'a str {
-    if matches!(kind, EntryKind::Directory) && !path.starts_with('/') && path.len() > 1 {
+fn is_user_excluded(path: &str, services: &DomainServices<'_>) -> bool {
+    if services.excludes.is_excluded(path) {
+        return true;
+    }
+    let normalized = services.normalizer.normalize(path);
+    normalized != path && services.excludes.is_excluded(&normalized)
+}
+
+fn strip_directory_trailing_slash(path: &str, kind: EntryKind) -> &str {
+    if kind == EntryKind::Directory && !path.starts_with('/') && path.len() > 1 {
         path.strip_suffix('/').unwrap_or(path)
     } else {
         path
     }
-}
-
-fn matches_any_exclude(path: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|pattern| {
-        if pattern.contains('/') {
-            wildcard_match(pattern, path)
-        } else {
-            wildcard_match(pattern, path)
-                || path
-                    .split(['/', '\\'])
-                    .filter(|seg| !seg.is_empty())
-                    .any(|seg| wildcard_match(pattern, seg))
-        }
-    })
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0, 0);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0;
-
-    while t < txt.len() {
-        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pat.len() && pat[p] == '*' {
-            star_idx = Some(p);
-            match_idx = t;
-            p += 1;
-        } else if let Some(star) = star_idx {
-            p = star + 1;
-            match_idx += 1;
-            t = match_idx;
-        } else {
-            return false;
-        }
-    }
-
-    while p < pat.len() && pat[p] == '*' {
-        p += 1;
-    }
-
-    p == pat.len()
 }

@@ -86,6 +86,10 @@ impl NormalizedPath {
         self.0.split('/')
     }
 
+    pub fn parent_prefixes(&self) -> impl Iterator<Item = &str> {
+        self.0.match_indices('/').map(|(idx, _)| &self.0[..idx])
+    }
+
     pub fn case_folded_key(&self) -> String {
         self.0.to_lowercase()
     }

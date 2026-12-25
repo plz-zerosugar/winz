@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use winz::adapters::ArchiveSource;
 use winz::adapters::zip_format::{
-    CDH_SIGNATURE, EOCD_SIGNATURE, EXTRA_ID_UNICODE_PATH, GPBF_DATA_DESCRIPTOR, GPBF_UTF8,
-    LFH_SIGNATURE, METHOD_STORE, read_u16_le, read_u32_le,
+    CDH_SIGNATURE, EOCD_SIGNATURE, EXTRA_ID_UNICODE_PATH, GPBF_DATA_DESCRIPTOR, GPBF_ENCRYPTED,
+    GPBF_UTF8, HOST_OS_MACOS_DARWIN, LFH_SIGNATURE, METHOD_STORE, UNICODE_PATH_VERSION,
+    ZIP64_U16_SENTINEL, ZIP64_U32_SENTINEL, read_u16_le, read_u32_le,
 };
 use winz::adapters::zip_source::ZipSource;
 use winz::cli::{EXIT_ERROR, EXIT_OK, EXIT_STRICT_WARNING, parse_args, run};
-use winz::domain::entry::RawPath;
+use winz::domain::entry::{EntryKind, RawPath};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -529,7 +530,7 @@ fn stale_unicode_extra_field_0x7075_warns_in_check_and_is_stripped_by_fix() {
     let mut extra_7075 = Vec::new();
     extra_7075.extend_from_slice(&EXTRA_ID_UNICODE_PATH.to_le_bytes());
     extra_7075.extend_from_slice(&((5 + stale_extra_name.len()) as u16).to_le_bytes());
-    extra_7075.push(1u8); // version 1
+    extra_7075.push(UNICODE_PATH_VERSION);
     extra_7075.extend_from_slice(&crc32fast::hash(header_name).to_le_bytes());
     extra_7075.extend_from_slice(stale_extra_name);
 
@@ -792,4 +793,361 @@ fn check_inspects_directory_directly_and_binary_runs_end_to_end() {
     let out = String::from_utf8(check_dir.stdout).unwrap();
     assert!(out.contains("non_nfc_path"));
     assert!(out.contains("macos_metadata"));
+}
+
+#[test]
+fn cp949_check_roundtrips_ambiguous_hangul_and_rejects_utf8_archives() {
+    let temp = TempDir::new("cp949-bidir");
+
+    // "트.txt" in CP949 (0xC6 0xAE) overlaps valid UTF-8 U+01AE ("Ʈ")
+    let cp949_src = temp.path().join("트.txt");
+    fs::write(&cp949_src, "ambiguous cp949").unwrap();
+    let cp949_zip = temp.path().join("cp949_t.zip");
+    let (pack_code, _, pack_err) = run_cli([
+        "pack",
+        cp949_src.to_str().unwrap(),
+        "--encoding",
+        "cp949",
+        "-o",
+        cp949_zip.to_str().unwrap(),
+    ]);
+    assert_eq!(pack_code, EXIT_OK, "pack stderr={pack_err}");
+
+    let (check_cp949, check_out, check_err) = run_cli([
+        "check",
+        "--encoding",
+        "cp949",
+        "--strict",
+        cp949_zip.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        check_cp949, EXIT_OK,
+        "cp949 check false positive: stdout={check_out} stderr={check_err}"
+    );
+
+    let utf8_src = temp.path().join("한글.txt");
+    fs::write(&utf8_src, "utf8 flagged").unwrap();
+    let utf8_zip = temp.path().join("utf8_flagged.zip");
+    let (utf8_pack, _, _) = run_cli([
+        "pack",
+        utf8_src.to_str().unwrap(),
+        "-o",
+        utf8_zip.to_str().unwrap(),
+    ]);
+    assert_eq!(utf8_pack, EXIT_OK);
+    let (utf8_as_cp949, utf8_out, _) = run_cli([
+        "check",
+        "--encoding",
+        "cp949",
+        "--strict",
+        utf8_zip.to_str().unwrap(),
+    ]);
+    assert_eq!(utf8_as_cp949, EXIT_ERROR);
+    assert!(utf8_out.contains("invalid_encoding"));
+
+    let unflagged_utf8 = temp.path().join("utf8_unflagged.zip");
+    write_synthetic_store_zip(
+        &unflagged_utf8,
+        &[SyntheticEntry {
+            name_bytes: "한글.txt".as_bytes(),
+            gpbf: 0,
+            data: b"raw utf8",
+            crc32_override: None,
+            extra: &[],
+        }],
+    );
+    let (unflagged_code, unflagged_out, _) = run_cli([
+        "check",
+        "--encoding",
+        "cp949",
+        "--strict",
+        unflagged_utf8.to_str().unwrap(),
+    ]);
+    assert_eq!(unflagged_code, EXIT_ERROR);
+    assert!(unflagged_out.contains("invalid_encoding"));
+}
+
+#[test]
+fn pack_same_input_and_output_path_fails_without_destroying_original() {
+    let temp = TempDir::new("pack-same-path");
+    let archive = temp.path().join("archive.zip");
+    let original = vec![b'X'; 2000];
+    fs::write(&archive, &original).unwrap();
+
+    let (code, _, stderr) = run_cli([
+        "pack",
+        archive.to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+        "--force",
+    ]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(stderr.contains("cannot be the same as the output path"));
+    assert_eq!(fs::read(&archive).unwrap(), original);
+
+    let bin = env!("CARGO_BIN_EXE_winz");
+    let out = Command::new(bin)
+        .current_dir(temp.path())
+        .args(["pack", "./archive.zip", "--force"])
+        .output()
+        .expect("run winz pack on same default output");
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_ERROR)));
+    assert_eq!(fs::read(&archive).unwrap(), original);
+}
+
+#[test]
+fn check_detects_file_vs_implicit_parent_directory_collision() {
+    let temp = TempDir::new("implicit-dir-collision");
+    let zip_path = temp.path().join("collision.zip");
+    write_synthetic_store_zip(
+        &zip_path,
+        &[
+            SyntheticEntry {
+                name_bytes: b"FOO",
+                gpbf: GPBF_UTF8,
+                data: b"file",
+                crc32_override: None,
+                extra: &[],
+            },
+            SyntheticEntry {
+                name_bytes: b"foo/bar.txt",
+                gpbf: GPBF_UTF8,
+                data: b"nested",
+                crc32_override: None,
+                extra: &[],
+            },
+        ],
+    );
+
+    let (code, stdout, _) = run_cli(["check", "--strict", zip_path.to_str().unwrap()]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(stdout.contains("case_insensitive_collision"));
+}
+
+#[test]
+fn check_enforces_security_on_symlinks_and_recognizes_macos_darwin_host_os() {
+    let temp = TempDir::new("darwin-symlink-sec");
+    let zip_path = temp.path().join("darwin_symlinks.zip");
+
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    let specs: &[(&[u8], u16)] = &[
+        (b"../../etc/passwd", GPBF_UTF8),
+        (b"secret_link.txt", GPBF_UTF8 | GPBF_ENCRYPTED),
+    ];
+    for &(name_bytes, gpbf) in specs {
+        let lfh_offset = out.len() as u32;
+        let data = b"/etc/passwd";
+        let crc = crc32fast::hash(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+
+        out.extend_from_slice(&LFH_SIGNATURE.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&gpbf.to_le_bytes());
+        out.extend_from_slice(&METHOD_STORE.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&((1u16 << 5) | 1).to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&CDH_SIGNATURE.to_le_bytes());
+        cd.extend_from_slice(&((HOST_OS_MACOS_DARWIN << 8) | 20).to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&gpbf.to_le_bytes());
+        cd.extend_from_slice(&METHOD_STORE.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&((1u16 << 5) | 1).to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&name_len.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&(0o120_777u32 << 16).to_le_bytes());
+        cd.extend_from_slice(&lfh_offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(&zip_path, out).unwrap();
+
+    let source = ZipSource::open(&zip_path).unwrap();
+    let raw_entries = source.read_entries().unwrap();
+    assert!(raw_entries.iter().all(|e| e.kind == EntryKind::Symlink));
+
+    let (code, stdout, _) = run_cli(["check", zip_path.to_str().unwrap()]);
+    assert_eq!(code, EXIT_ERROR);
+    assert!(stdout.contains("symlink_encountered"));
+    assert!(stdout.contains("unsafe_path"));
+    assert!(stdout.contains("encrypted_entry"));
+}
+
+#[test]
+fn zip_source_rejects_malformed_zip64_sentinels_and_multidisk_headers() {
+    let temp = TempDir::new("zip64-multidisk");
+
+    let mut eocd_disk_ffff = Vec::new();
+    eocd_disk_ffff.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+    eocd_disk_ffff.extend_from_slice(&ZIP64_U16_SENTINEL.to_le_bytes());
+    eocd_disk_ffff.extend_from_slice(&0u16.to_le_bytes());
+    eocd_disk_ffff.extend_from_slice(&0u16.to_le_bytes());
+    eocd_disk_ffff.extend_from_slice(&0u16.to_le_bytes());
+    eocd_disk_ffff.extend_from_slice(&0u32.to_le_bytes());
+    eocd_disk_ffff.extend_from_slice(&0u32.to_le_bytes());
+    eocd_disk_ffff.extend_from_slice(&0u16.to_le_bytes());
+    let p1 = temp.path().join("disk_ffff.zip");
+    fs::write(&p1, eocd_disk_ffff).unwrap();
+    assert!(ZipSource::open(&p1).is_err());
+
+    let mut eocd_mismatch = Vec::new();
+    eocd_mismatch.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+    eocd_mismatch.extend_from_slice(&0u16.to_le_bytes());
+    eocd_mismatch.extend_from_slice(&0u16.to_le_bytes());
+    eocd_mismatch.extend_from_slice(&0u16.to_le_bytes());
+    eocd_mismatch.extend_from_slice(&1u16.to_le_bytes());
+    eocd_mismatch.extend_from_slice(&0u32.to_le_bytes());
+    eocd_mismatch.extend_from_slice(&0u32.to_le_bytes());
+    eocd_mismatch.extend_from_slice(&0u16.to_le_bytes());
+    let p2 = temp.path().join("disk_entries_mismatch.zip");
+    fs::write(&p2, eocd_mismatch).unwrap();
+    assert!(ZipSource::open(&p2).is_err());
+
+    let p3 = temp.path().join("cdh_sentinel_no_extra.zip");
+    write_synthetic_store_zip(
+        &p3,
+        &[SyntheticEntry {
+            name_bytes: b"big.bin",
+            gpbf: GPBF_UTF8,
+            data: b"abc",
+            crc32_override: None,
+            extra: &[],
+        }],
+    );
+    let mut bytes = fs::read(&p3).unwrap();
+    let cd_pos = bytes
+        .windows(4)
+        .position(|w| w == CDH_SIGNATURE.to_le_bytes())
+        .unwrap();
+    bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&ZIP64_U32_SENTINEL.to_le_bytes());
+    fs::write(&p3, bytes).unwrap();
+    let err = ZipSource::open(&p3).unwrap_err().to_string();
+    assert!(err.contains("0x0001"), "unexpected error: {err}");
+}
+
+#[test]
+fn unicode_extra_field_0x7075_ignores_mismatched_name_crc32() {
+    let temp = TempDir::new("unicode-extra-crc");
+    let zip_path = temp.path().join("wrong_crc_7075.zip");
+
+    let header_name = b"actual.txt";
+    let stale_name = b"old_name.txt";
+    let mut extra_7075 = Vec::new();
+    extra_7075.extend_from_slice(&EXTRA_ID_UNICODE_PATH.to_le_bytes());
+    extra_7075.extend_from_slice(&((5 + stale_name.len()) as u16).to_le_bytes());
+    extra_7075.push(UNICODE_PATH_VERSION);
+    extra_7075.extend_from_slice(&crc32fast::hash(stale_name).to_le_bytes());
+    extra_7075.extend_from_slice(stale_name);
+
+    write_synthetic_store_zip(
+        &zip_path,
+        &[SyntheticEntry {
+            name_bytes: header_name,
+            gpbf: GPBF_UTF8,
+            data: b"hello",
+            crc32_override: None,
+            extra: &extra_7075,
+        }],
+    );
+
+    let (code, stdout, _) = run_cli(["check", "--strict", zip_path.to_str().unwrap()]);
+    assert_eq!(code, EXIT_OK, "unexpected issues: {stdout}");
+    assert!(!stdout.contains("unicode_extra_mismatch"));
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_symlink_output_dir_symlink_check_and_deref_dry_run_consistency() {
+    let temp = TempDir::new("unix-symlink-edges");
+
+    let src_file = temp.path().join("plain.txt");
+    fs::write(&src_file, "hello").unwrap();
+    let broken_out = temp.path().join("broken_out.zip");
+    symlink(temp.path().join("does_not_exist"), &broken_out).unwrap();
+    let (no_force, _, no_force_err) = run_cli([
+        "pack",
+        src_file.to_str().unwrap(),
+        "-o",
+        broken_out.to_str().unwrap(),
+    ]);
+    assert_eq!(no_force, EXIT_ERROR);
+    assert!(no_force_err.contains("already exists"));
+    assert!(
+        broken_out
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let clean_dir = temp.path().join("clean_dir");
+    fs::create_dir_all(&clean_dir).unwrap();
+    fs::write(clean_dir.join("ok.txt"), "clean").unwrap();
+    let clean_link = temp.path().join("clean_link");
+    symlink(&clean_dir, &clean_link).unwrap();
+    let (clean_code, clean_out, clean_err) =
+        run_cli(["check", "--strict", clean_link.to_str().unwrap()]);
+    assert_eq!(
+        clean_code, EXIT_OK,
+        "clean dir symlink check failed: stdout={clean_out} stderr={clean_err}"
+    );
+
+    let real_dir = temp.path().join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(real_dir.join("CON.txt"), "reserved").unwrap();
+    let dir_link = temp.path().join("dir_link");
+    symlink(&real_dir, &dir_link).unwrap();
+
+    let (check_link_code, check_link_out, _) = run_cli(["check", dir_link.to_str().unwrap()]);
+    assert_eq!(check_link_code, EXIT_ERROR);
+    assert!(check_link_out.contains("windows_reserved_name"));
+
+    let pack_root = temp.path().join("pack_root");
+    let sub_target = temp.path().join("sub_target");
+    fs::create_dir_all(&pack_root).unwrap();
+    fs::create_dir_all(&sub_target).unwrap();
+    symlink(&sub_target, pack_root.join("sub_link")).unwrap();
+
+    let deref_out = temp.path().join("deref_dir.zip");
+    let (dry_code, dry_out, dry_err) = run_cli([
+        "pack",
+        pack_root.to_str().unwrap(),
+        "--symlinks",
+        "deref",
+        "--dry-run",
+        "--json",
+        "-o",
+        deref_out.to_str().unwrap(),
+    ]);
+    assert_eq!(dry_code, EXIT_ERROR);
+    assert!(dry_out.is_empty());
+    assert!(dry_err.contains("cannot dereference non-file symlink"));
+    assert!(!deref_out.exists());
 }

@@ -1,12 +1,10 @@
+use winz::adapters::codec::{GlobExcludeMatcher, UnicodeNfcNormalizer, WindowsFilenameCodec};
 use winz::domain::entry::{CompressionMethod, EntryKind, RawEntry, RawPath};
 use winz::domain::issue::{IssueCode, Severity};
 use winz::domain::path::{NormalizedPath, PathSyntaxError, is_macos_metadata_path};
-use winz::domain::plan::{SkipReason, plan_entries};
-use winz::domain::policy::{PlanMode, Policy, SourceEncoding, SymlinkPolicy, TargetEncoding};
-use winz::domain::ports::{
-    DecodeError, DomainServices, EncodeError, EncodedFilename, FilenameDecoder, FilenameEncoder,
-    PathNormalizer, Utf8OnlyEncoder,
-};
+use winz::domain::plan::{ExitStatus, SkipReason, plan_entries};
+use winz::domain::policy::{PlanMode, Policy, SymlinkPolicy, TargetEncoding};
+use winz::domain::ports::{DomainServices, NoExcludes};
 
 fn text_file(path: &str) -> RawEntry {
     RawEntry {
@@ -17,64 +15,12 @@ fn text_file(path: &str) -> RawEntry {
     }
 }
 
-struct HangulTestNormalizer;
-
-impl PathNormalizer for HangulTestNormalizer {
-    fn normalize(&self, input: &str) -> String {
-        input.replace("\u{1100}\u{1161}", "\u{AC00}")
-    }
-}
-
-struct MockCp949Encoder;
-
-impl FilenameEncoder for MockCp949Encoder {
-    fn encode(
-        &self,
-        path: &NormalizedPath,
-        encoding: TargetEncoding,
-    ) -> Result<EncodedFilename, EncodeError> {
-        match encoding {
-            TargetEncoding::Utf8 => Utf8OnlyEncoder.encode(path, TargetEncoding::Utf8),
-            TargetEncoding::Cp949 => {
-                if let Some(ch) = path
-                    .as_str()
-                    .chars()
-                    .find(|ch| !ch.is_ascii() && !('\u{AC00}'..='\u{D7A3}').contains(ch))
-                {
-                    return Err(EncodeError::Unencodable {
-                        encoding: TargetEncoding::Cp949,
-                        detail: format!("character '{ch}' cannot be encoded in CP949"),
-                    });
-                }
-                Ok(EncodedFilename {
-                    bytes: path.as_str().as_bytes().to_vec(),
-                    set_utf8_flag: false,
-                })
-            }
-        }
-    }
-}
-
-struct MockCp949Decoder;
-
-impl FilenameDecoder for MockCp949Decoder {
-    fn decode(
-        &self,
-        raw_bytes: &[u8],
-        utf8_flag: bool,
-        _source_encoding: SourceEncoding,
-    ) -> Result<String, DecodeError> {
-        if utf8_flag {
-            return std::str::from_utf8(raw_bytes)
-                .map(ToOwned::to_owned)
-                .map_err(|_| DecodeError::InvalidUtf8);
-        }
-        if raw_bytes == [0xB0, 0xA1, b'.', b't', b'x', b't'] {
-            return Ok("가.txt".to_owned());
-        }
-        std::str::from_utf8(raw_bytes)
-            .map(ToOwned::to_owned)
-            .map_err(|_| DecodeError::InvalidCp949)
+fn default_services() -> DomainServices<'static> {
+    DomainServices {
+        normalizer: &UnicodeNfcNormalizer,
+        encoder: &WindowsFilenameCodec,
+        decoder: &WindowsFilenameCodec,
+        excludes: &NoExcludes,
     }
 }
 
@@ -98,7 +44,7 @@ fn macos_metadata_is_filtered_in_transform_and_warned_in_check() {
     ];
 
     let policy = Policy::default();
-    let services = DomainServices::std_default();
+    let services = default_services();
     let transform = plan_entries(&entries, &policy, PlanMode::Transform, &services);
 
     assert_eq!(transform.skipped.len(), 11);
@@ -114,7 +60,7 @@ fn macos_metadata_is_filtered_in_transform_and_warned_in_check() {
         kept_paths,
         vec!["Thumbs.db", "nested/desktop.ini", "docs/report.pdf"]
     );
-    assert_eq!(transform.exit_code(true), 0);
+    assert_eq!(transform.exit_status(true), ExitStatus::Ok);
 
     let check = plan_entries(&entries, &policy, PlanMode::Check, &services);
     let metadata_warnings: Vec<_> = check
@@ -140,12 +86,7 @@ fn keep_metadata_preserves_ds_store_in_transform() {
         ..Default::default()
     };
 
-    let plan = plan_entries(
-        &entries,
-        &policy,
-        PlanMode::Transform,
-        &DomainServices::std_default(),
-    );
+    let plan = plan_entries(&entries, &policy, PlanMode::Transform, &default_services());
     assert!(plan.skipped.is_empty());
     assert_eq!(plan.entries.len(), 2);
     assert!(plan.issues.is_empty());
@@ -157,21 +98,27 @@ fn user_excludes_skip_matching_entries_in_transform() {
         text_file("debug.log"),
         text_file("logs/server.log"),
         text_file("build/output.o"),
+        text_file("docs/\u{1100}\u{1161}.tmp"),
         text_file("src/main.rs"),
     ];
+    let patterns = vec![
+        "*.log".to_owned(),
+        "build/*".to_owned(),
+        "가.tmp".to_owned(),
+    ];
+    let matcher = GlobExcludeMatcher::new(&patterns).unwrap();
     let policy = Policy {
-        extra_excludes: vec!["*.log".to_owned(), "build/*".to_owned()],
+        extra_excludes: patterns,
         ..Default::default()
     };
+    let services = DomainServices {
+        excludes: &matcher,
+        ..default_services()
+    };
 
-    let plan = plan_entries(
-        &entries,
-        &policy,
-        PlanMode::Transform,
-        &DomainServices::std_default(),
-    );
+    let plan = plan_entries(&entries, &policy, PlanMode::Transform, &services);
 
-    assert_eq!(plan.skipped.len(), 3);
+    assert_eq!(plan.skipped.len(), 4);
     assert!(
         plan.skipped
             .iter()
@@ -206,7 +153,7 @@ fn windows_forbidden_chars_reserved_names_trailing_chars_and_long_paths() {
         &entries,
         &Policy::default(),
         PlanMode::Check,
-        &DomainServices::std_default(),
+        &default_services(),
     );
 
     let count = |code: IssueCode| plan.issues.iter().filter(|i| i.code == code).count();
@@ -280,7 +227,7 @@ fn normalized_path_parse_and_unsafe_paths() {
         &entries,
         &Policy::default(),
         PlanMode::Transform,
-        &DomainServices::std_default(),
+        &default_services(),
     );
 
     let unsafe_count = plan
@@ -297,10 +244,7 @@ fn normalized_path_parse_and_unsafe_paths() {
 fn nfd_detection_and_normalized_path_collision() {
     let nfd_entry = text_file("docs/\u{1100}\u{1161}.txt");
     let nfc_entry = text_file("docs/\u{AC00}.txt");
-    let services = DomainServices {
-        normalizer: &HangulTestNormalizer,
-        ..DomainServices::std_default()
-    };
+    let services = default_services();
 
     let check_single = plan_entries(
         std::slice::from_ref(&nfd_entry),
@@ -311,7 +255,7 @@ fn nfd_detection_and_normalized_path_collision() {
     assert_eq!(check_single.issues.len(), 1);
     assert_eq!(check_single.issues[0].code, IssueCode::NonNfcPath);
     assert_eq!(check_single.issues[0].severity, Severity::Error);
-    assert_eq!(check_single.exit_code(false), 1);
+    assert_eq!(check_single.exit_status(false), ExitStatus::Error);
 
     let transform_single = plan_entries(
         std::slice::from_ref(&nfd_entry),
@@ -338,7 +282,7 @@ fn nfd_detection_and_normalized_path_collision() {
         IssueCode::NormalizedPathCollision
     );
     assert_eq!(collision_plan.issues[0].severity, Severity::Error);
-    assert_eq!(collision_plan.exit_code(false), 1);
+    assert_eq!(collision_plan.exit_status(false), ExitStatus::Error);
 }
 
 #[test]
@@ -348,13 +292,94 @@ fn case_insensitive_ntfs_collision_detected() {
         &entries,
         &Policy::default(),
         PlanMode::Transform,
-        &DomainServices::std_default(),
+        &default_services(),
     );
 
     assert_eq!(plan.issues.len(), 1);
     assert_eq!(plan.issues[0].code, IssueCode::CaseInsensitiveCollision);
     assert_eq!(plan.issues[0].severity, Severity::Error);
-    assert_eq!(plan.exit_code(false), 1);
+    assert_eq!(plan.exit_status(false), ExitStatus::Error);
+}
+
+#[test]
+fn file_and_implicit_parent_directory_collisions_are_detected_in_both_orders() {
+    let services = default_services();
+
+    let file_first = plan_entries(
+        &[text_file("FOO"), text_file("foo/bar.txt")],
+        &Policy::default(),
+        PlanMode::Check,
+        &services,
+    );
+    assert_eq!(file_first.exit_status(false), ExitStatus::Error);
+    assert!(
+        file_first
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::CaseInsensitiveCollision)
+    );
+
+    let nested_first = plan_entries(
+        &[text_file("foo/bar.txt"), text_file("FOO")],
+        &Policy::default(),
+        PlanMode::Check,
+        &services,
+    );
+    assert_eq!(nested_first.exit_status(false), ExitStatus::Error);
+    assert!(
+        nested_first
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::CaseInsensitiveCollision)
+    );
+
+    let exact_file_first = plan_entries(
+        &[text_file("foo"), text_file("foo/bar.txt")],
+        &Policy::default(),
+        PlanMode::Check,
+        &services,
+    );
+    assert!(
+        exact_file_first
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::NormalizedPathCollision)
+    );
+
+    let exact_nested_first = plan_entries(
+        &[text_file("foo/bar.txt"), text_file("foo")],
+        &Policy::default(),
+        PlanMode::Check,
+        &services,
+    );
+    assert!(
+        exact_nested_first
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::NormalizedPathCollision)
+    );
+
+    let dir_entry = RawEntry {
+        path: RawPath::Text("foo/".to_owned()),
+        kind: EntryKind::Directory,
+        compression: CompressionMethod::Store,
+        encrypted: false,
+    };
+    let dir_first = plan_entries(
+        &[dir_entry.clone(), text_file("foo/bar.txt")],
+        &Policy::default(),
+        PlanMode::Check,
+        &services,
+    );
+    assert!(dir_first.issues.is_empty());
+
+    let file_before_dir = plan_entries(
+        &[text_file("foo/bar.txt"), dir_entry],
+        &Policy::default(),
+        PlanMode::Check,
+        &services,
+    );
+    assert!(file_before_dir.issues.is_empty());
 }
 
 #[test]
@@ -364,12 +389,8 @@ fn cp949_unencodable_reports_error() {
         target_encoding: TargetEncoding::Cp949,
         ..Default::default()
     };
-    let cp949_services = DomainServices {
-        encoder: &MockCp949Encoder,
-        ..DomainServices::std_default()
-    };
 
-    let plan = plan_entries(&entries, &policy, PlanMode::Transform, &cp949_services);
+    let plan = plan_entries(&entries, &policy, PlanMode::Transform, &default_services());
 
     assert_eq!(plan.entries.len(), 1);
     assert_eq!(plan.entries[0].path.as_str(), "한글.txt");
@@ -377,32 +398,17 @@ fn cp949_unencodable_reports_error() {
     assert_eq!(plan.issues.len(), 1);
     assert_eq!(plan.issues[0].code, IssueCode::UnencodableForTarget);
     assert_eq!(plan.issues[0].severity, Severity::Error);
-
-    let utf8_only_plan = plan_entries(
-        &[text_file("ascii.txt")],
-        &policy,
-        PlanMode::Transform,
-        &DomainServices::std_default(),
-    );
-    assert!(utf8_only_plan.entries.is_empty());
-    assert_eq!(utf8_only_plan.issues.len(), 1);
-    assert_eq!(
-        utf8_only_plan.issues[0].code,
-        IssueCode::UnencodableForTarget
-    );
 }
 
 #[test]
-fn symlink_policies_behave_as_specified() {
+fn symlink_policies_behave_as_specified_and_check_still_runs_security_checks() {
     let symlink = RawEntry {
         path: RawPath::Text("link.txt".to_owned()),
-        kind: EntryKind::Symlink {
-            target: Some("target.txt".to_owned()),
-        },
+        kind: EntryKind::Symlink,
         compression: CompressionMethod::Store,
         encrypted: false,
     };
-    let services = DomainServices::std_default();
+    let services = default_services();
 
     let skip_plan = plan_entries(
         std::slice::from_ref(&symlink),
@@ -416,8 +422,8 @@ fn symlink_policies_behave_as_specified() {
     assert_eq!(skip_plan.issues.len(), 1);
     assert_eq!(skip_plan.issues[0].code, IssueCode::SymlinkEncountered);
     assert_eq!(skip_plan.issues[0].severity, Severity::Warning);
-    assert_eq!(skip_plan.exit_code(false), 0);
-    assert_eq!(skip_plan.exit_code(true), 2);
+    assert_eq!(skip_plan.exit_status(false), ExitStatus::Ok);
+    assert_eq!(skip_plan.exit_status(true), ExitStatus::StrictWarning);
 
     let deref_policy = Policy {
         symlink_policy: SymlinkPolicy::Dereference,
@@ -443,11 +449,54 @@ fn symlink_policies_behave_as_specified() {
     assert_eq!(err_plan.issues.len(), 1);
     assert_eq!(err_plan.issues[0].code, IssueCode::SymlinkEncountered);
     assert_eq!(err_plan.issues[0].severity, Severity::Error);
-    assert_eq!(err_plan.exit_code(false), 1);
+    assert_eq!(err_plan.exit_status(false), ExitStatus::Error);
+
+    let malicious_symlinks = vec![
+        RawEntry {
+            path: RawPath::Text("../../etc/passwd".to_owned()),
+            kind: EntryKind::Symlink,
+            compression: CompressionMethod::Store,
+            encrypted: false,
+        },
+        RawEntry {
+            path: RawPath::Text("secret_link.txt".to_owned()),
+            kind: EntryKind::Symlink,
+            compression: CompressionMethod::Store,
+            encrypted: true,
+        },
+    ];
+    let check_plan = plan_entries(
+        &malicious_symlinks,
+        &Policy::default(),
+        PlanMode::Check,
+        &services,
+    );
+    assert_eq!(check_plan.exit_status(false), ExitStatus::Error);
+    assert!(
+        check_plan
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::UnsafePath && i.severity == Severity::Error)
+    );
+    assert!(
+        check_plan
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::EncryptedEntry && i.severity == Severity::Error)
+    );
+    assert_eq!(
+        check_plan
+            .issues
+            .iter()
+            .filter(|i| i.code == IssueCode::SymlinkEncountered)
+            .count(),
+        2
+    );
 }
 
 #[test]
-fn zip_bytes_missing_utf8_flag_invalid_encoding_and_unicode_extra_mismatch() {
+fn zip_bytes_check_validates_utf8_and_cp949_both_directions() {
+    let services = default_services();
     let entries = vec![
         RawEntry {
             path: RawPath::ZipBytes {
@@ -491,24 +540,13 @@ fn zip_bytes_missing_utf8_flag_invalid_encoding_and_unicode_extra_mismatch() {
         },
     ];
 
-    let check = plan_entries(
-        &entries,
-        &Policy::default(),
-        PlanMode::Check,
-        &DomainServices::std_default(),
-    );
+    let check = plan_entries(&entries, &Policy::default(), PlanMode::Check, &services);
 
     assert!(
         check
             .issues
             .iter()
             .any(|i| i.code == IssueCode::MissingUtf8Flag && i.severity == Severity::Error)
-    );
-    assert!(
-        check
-            .issues
-            .iter()
-            .any(|i| i.code == IssueCode::InvalidEncoding && i.severity == Severity::Error)
     );
     assert!(
         check
@@ -523,20 +561,65 @@ fn zip_bytes_missing_utf8_flag_invalid_encoding_and_unicode_extra_mismatch() {
         target_encoding: TargetEncoding::Cp949,
         ..Default::default()
     };
-    let cp949_services = DomainServices {
-        encoder: &MockCp949Encoder,
-        decoder: &MockCp949Decoder,
-        ..DomainServices::std_default()
+
+    // CP949 "트" (0xC6 0xAE) overlaps valid UTF-8 U+01AE ("Ʈ")
+    let cp949_ambiguous = RawEntry {
+        path: RawPath::ZipBytes {
+            raw_bytes: vec![0xC6, 0xAE, b'.', b't', b'x', b't'],
+            utf8_flag: false,
+            unicode_extra_path: None,
+        },
+        kind: EntryKind::File,
+        compression: CompressionMethod::Deflate,
+        encrypted: false,
     };
-    let cp949_check = plan_entries(
-        &[entries[1].clone()],
+    let cp949_ok = plan_entries(
+        &[entries[1].clone(), cp949_ambiguous],
         &cp949_policy,
         PlanMode::Check,
-        &cp949_services,
+        &services,
     );
-    assert!(cp949_check.issues.is_empty());
-    assert_eq!(cp949_check.entries.len(), 1);
-    assert_eq!(cp949_check.entries[0].path.as_str(), "가.txt");
+    assert!(cp949_ok.issues.is_empty(), "issues: {:?}", cp949_ok.issues);
+    assert_eq!(cp949_ok.entries.len(), 2);
+    assert_eq!(cp949_ok.entries[0].path.as_str(), "가.txt");
+    assert_eq!(cp949_ok.entries[1].path.as_str(), "트.txt");
+
+    let utf8_flagged = RawEntry {
+        path: RawPath::ZipBytes {
+            raw_bytes: "한글.txt".as_bytes().to_vec(),
+            utf8_flag: true,
+            unicode_extra_path: None,
+        },
+        kind: EntryKind::File,
+        compression: CompressionMethod::Deflate,
+        encrypted: false,
+    };
+    let cp949_reject_utf8_flag =
+        plan_entries(&[utf8_flagged], &cp949_policy, PlanMode::Check, &services);
+    assert_eq!(cp949_reject_utf8_flag.exit_status(false), ExitStatus::Error);
+    assert!(
+        cp949_reject_utf8_flag
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::InvalidEncoding)
+    );
+
+    let cp949_reject_unflagged_utf8 = plan_entries(
+        &[entries[0].clone()],
+        &cp949_policy,
+        PlanMode::Check,
+        &services,
+    );
+    assert_eq!(
+        cp949_reject_unflagged_utf8.exit_status(false),
+        ExitStatus::Error
+    );
+    assert!(
+        cp949_reject_unflagged_utf8
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::InvalidEncoding)
+    );
 }
 
 #[test]
@@ -557,12 +640,7 @@ fn unsupported_compression_and_encrypted_entries_fail_in_both_modes() {
     ];
 
     for mode in [PlanMode::Transform, PlanMode::Check] {
-        let plan = plan_entries(
-            &entries,
-            &Policy::default(),
-            mode,
-            &DomainServices::std_default(),
-        );
+        let plan = plan_entries(&entries, &Policy::default(), mode, &default_services());
         assert!(plan.entries.is_empty());
         assert!(
             plan.issues
@@ -575,21 +653,21 @@ fn unsupported_compression_and_encrypted_entries_fail_in_both_modes() {
                 .iter()
                 .any(|i| i.code == IssueCode::EncryptedEntry && i.severity == Severity::Error)
         );
-        assert_eq!(plan.exit_code(false), 1);
+        assert_eq!(plan.exit_status(false), ExitStatus::Error);
     }
 }
 
 #[test]
-fn exit_codes_distinguish_ok_error_and_strict_warning() {
-    let services = DomainServices::std_default();
+fn exit_statuses_distinguish_ok_error_and_strict_warning() {
+    let services = default_services();
     let clean = plan_entries(
         &[text_file("clean.txt")],
         &Policy::default(),
         PlanMode::Check,
         &services,
     );
-    assert_eq!(clean.exit_code(false), 0);
-    assert_eq!(clean.exit_code(true), 0);
+    assert_eq!(clean.exit_status(false), ExitStatus::Ok);
+    assert_eq!(clean.exit_status(true), ExitStatus::Ok);
 
     let warn_only = plan_entries(
         &[text_file(".DS_Store")],
@@ -597,8 +675,8 @@ fn exit_codes_distinguish_ok_error_and_strict_warning() {
         PlanMode::Check,
         &services,
     );
-    assert_eq!(warn_only.exit_code(false), 0);
-    assert_eq!(warn_only.exit_code(true), 2);
+    assert_eq!(warn_only.exit_status(false), ExitStatus::Ok);
+    assert_eq!(warn_only.exit_status(true), ExitStatus::StrictWarning);
 
     let error_and_warn = plan_entries(
         &[text_file(".DS_Store"), text_file("CON.txt")],
@@ -606,6 +684,6 @@ fn exit_codes_distinguish_ok_error_and_strict_warning() {
         PlanMode::Check,
         &services,
     );
-    assert_eq!(error_and_warn.exit_code(false), 1);
-    assert_eq!(error_and_warn.exit_code(true), 1);
+    assert_eq!(error_and_warn.exit_status(false), ExitStatus::Error);
+    assert_eq!(error_and_warn.exit_status(true), ExitStatus::Error);
 }

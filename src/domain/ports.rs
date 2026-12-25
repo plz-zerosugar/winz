@@ -15,7 +15,6 @@ pub enum EncodeError {
         encoding: TargetEncoding,
         detail: String,
     },
-    UnsupportedEncoding(TargetEncoding),
 }
 
 impl fmt::Display for EncodeError {
@@ -23,12 +22,6 @@ impl fmt::Display for EncodeError {
         match self {
             Self::Unencodable { encoding, detail } => {
                 write!(f, "path cannot be encoded as {encoding:?}: {detail}")
-            }
-            Self::UnsupportedEncoding(encoding) => {
-                write!(
-                    f,
-                    "target encoding {encoding:?} is not supported by this encoder"
-                )
             }
         }
     }
@@ -78,73 +71,18 @@ pub trait ExcludeMatcher {
     fn is_excluded(&self, path: &str) -> bool;
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoExcludes;
+
+impl ExcludeMatcher for NoExcludes {
+    fn is_excluded(&self, _path: &str) -> bool {
+        false
+    }
+}
+
 pub struct DomainServices<'a> {
     pub normalizer: &'a dyn PathNormalizer,
     pub encoder: &'a dyn FilenameEncoder,
     pub decoder: &'a dyn FilenameDecoder,
-    pub excludes: Option<&'a dyn ExcludeMatcher>,
-}
-
-impl DomainServices<'static> {
-    pub fn std_default() -> Self {
-        Self {
-            normalizer: &IdentityNormalizer,
-            encoder: &Utf8OnlyEncoder,
-            decoder: &Utf8OnlyDecoder,
-            excludes: None,
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct IdentityNormalizer;
-
-impl PathNormalizer for IdentityNormalizer {
-    fn normalize(&self, input: &str) -> String {
-        input.to_owned()
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Utf8OnlyEncoder;
-
-impl FilenameEncoder for Utf8OnlyEncoder {
-    fn encode(
-        &self,
-        path: &NormalizedPath,
-        encoding: TargetEncoding,
-    ) -> Result<EncodedFilename, EncodeError> {
-        match encoding {
-            TargetEncoding::Utf8 => Ok(EncodedFilename {
-                bytes: path.as_str().as_bytes().to_vec(),
-                set_utf8_flag: true,
-            }),
-            TargetEncoding::Cp949 => Err(EncodeError::UnsupportedEncoding(TargetEncoding::Cp949)),
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Utf8OnlyDecoder;
-
-impl FilenameDecoder for Utf8OnlyDecoder {
-    fn decode(
-        &self,
-        raw_bytes: &[u8],
-        utf8_flag: bool,
-        source_encoding: SourceEncoding,
-    ) -> Result<String, DecodeError> {
-        if utf8_flag {
-            return std::str::from_utf8(raw_bytes)
-                .map(ToOwned::to_owned)
-                .map_err(|_| DecodeError::InvalidUtf8);
-        }
-
-        match source_encoding {
-            SourceEncoding::Cp949 => Err(DecodeError::InvalidCp949),
-            SourceEncoding::Auto | SourceEncoding::Utf8 => std::str::from_utf8(raw_bytes)
-                .map(ToOwned::to_owned)
-                .map_err(|_| DecodeError::InvalidUtf8),
-        }
-    }
+    pub excludes: &'a dyn ExcludeMatcher,
 }

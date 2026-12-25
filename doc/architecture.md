@@ -29,7 +29,7 @@
 ### 데이터 흐름
 
 ```text
-[CLI Shell: src/cli.rs]
+[CLI Shell: src/cli/]
    │  CLI 인자 파싱 -> Command + Policy
    ▼
 [Source Adapter: src/adapters/]
@@ -38,12 +38,12 @@
 [Pure Domain: src/domain/]
    │  plan_entries(&[RawEntry], &Policy, PlanMode, &DomainServices)
    │   ├─ 1. macOS 메타데이터 판별 (Transform: 제외 / Check: 경고 보고)
-   │   ├─ 2. 심볼릭 링크 정책 적용 (기본: SkipWarn)
+   │   ├─ 2. 심볼릭 링크 정책 적용 (Transform 기본: SkipWarn / Check: 경고 후 후속 검사 유지)
    │   ├─ 3. 압축 방식·암호화 호환성 검사 (Store/Deflate 외 오류)
-   │   ├─ 4. 경로 디코딩 + NFC 정규화 + 0x7075 불일치 검사
+   │   ├─ 4. 경로 디코딩 + NFC 정규화 + 0x7075 불일치 검사 (Check + CP949: 원시 바이트·bit 11 검증)
    │   ├─ 5. NormalizedPath 생성 (Zip Slip, 절대 경로, 제어 문자 차단)
    │   ├─ 6. Windows 경로 규칙 검사 (금지 문자, 예약 이름, 후행 공백/점, 경로 길이)
-   │   ├─ 7. 정규화 후 중복 및 NTFS 대소문자 충돌 감지 (기본: 오류 중단)
+   │   ├─ 7. 정규화 후 중복, NTFS 대소문자 충돌, 파일-암묵적 상위 디렉터리 충돌 감지
    │   └─ 8. 대상 인코딩 변환 가능성 확인 (UTF-8 bit 11 또는 CP949; 불가 시 오류 중단)
    ▼
 ArchivePlan { entries: Vec<PlannedEntry>, skipped: Vec<SkippedEntry>, issues: Vec<Issue> }
@@ -60,7 +60,11 @@ ArchivePlan { entries: Vec<PlannedEntry>, skipped: Vec<SkippedEntry>, issues: Ve
 src/
 ├── main.rs              # 프로세스 진입점, 종료 코드 반환
 ├── lib.rs               # 라이브러리 루트
-├── cli.rs               # CLI 인자 파싱, Command 열거형, 출력 포맷터, ExitCode 매핑
+├── cli/
+│   ├── mod.rs           # CLI 공개 인터페이스 및 종료 코드 상수
+│   ├── args.rs          # CLI 인자 파싱, Command/TransformOptions, 도움말 텍스트
+│   ├── report.rs        # 텍스트 및 JSON 진단 보고서 포맷터
+│   └── run.rs           # 명령 실행 흐름, 공통 plan_and_report, ExitStatus -> 종료 코드 매핑
 ├── domain/
 │   ├── mod.rs
 │   ├── entry.rs         # RawEntry, RawPath, EntryKind, CompressionMethod

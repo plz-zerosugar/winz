@@ -7,9 +7,9 @@ use flate2::read::DeflateDecoder;
 
 use crate::adapters::zip_format::{
     CDH_SIGNATURE, EOCD_SIGNATURE, EXTRA_ID_UNICODE_PATH, EXTRA_ID_ZIP64, GPBF_ENCRYPTED,
-    GPBF_UTF8, LFH_SIGNATURE, METHOD_DEFLATE, METHOD_STORE, ZIP64_EOCD_SIGNATURE,
-    ZIP64_LOCATOR_SIGNATURE, ZIP64_U16_SENTINEL, ZIP64_U32_SENTINEL, read_u16_le, read_u32_le,
-    read_u64_le,
+    GPBF_UTF8, HOST_OS_MACOS_DARWIN, HOST_OS_UNIX, LFH_SIGNATURE, METHOD_DEFLATE, METHOD_STORE,
+    UNICODE_PATH_VERSION, ZIP64_EOCD_SIGNATURE, ZIP64_LOCATOR_SIGNATURE, ZIP64_U16_SENTINEL,
+    ZIP64_U32_SENTINEL, read_u16_le, read_u32_le, read_u64_le,
 };
 use crate::adapters::{AdapterError, ArchiveSource, EntryMetadata};
 use crate::domain::entry::{CompressionMethod, EntryKind, RawEntry, RawPath};
@@ -51,19 +51,26 @@ impl ZipSource {
         let (eocd_offset, eocd_bytes) = find_eocd(&mut file, file_len)?;
         let disk_num = read_u16_le(&eocd_bytes[4..6]);
         let cd_disk = read_u16_le(&eocd_bytes[6..8]);
-        let mut total_entries = u64::from(read_u16_le(&eocd_bytes[10..12]));
-        let mut cd_size = u64::from(read_u32_le(&eocd_bytes[12..16]));
-        let mut cd_offset = u64::from(read_u32_le(&eocd_bytes[16..20]));
+        let disk_entries = read_u16_le(&eocd_bytes[8..10]);
+        let eocd_total_entries = read_u16_le(&eocd_bytes[10..12]);
+        let eocd_cd_size = read_u32_le(&eocd_bytes[12..16]);
+        let eocd_cd_offset = read_u32_le(&eocd_bytes[16..20]);
 
-        let mut is_multi_disk = (disk_num != 0 && disk_num != ZIP64_U16_SENTINEL)
-            || (cd_disk != 0 && cd_disk != ZIP64_U16_SENTINEL);
+        let mut total_entries = u64::from(eocd_total_entries);
+        let mut cd_size = u64::from(eocd_cd_size);
+        let mut cd_offset = u64::from(eocd_cd_offset);
+        let mut found_zip64_locator = false;
+        let mut is_multi_disk = false;
 
         if eocd_offset >= ZIP64_LOCATOR_LEN as u64 {
             let mut locator = [0u8; ZIP64_LOCATOR_LEN];
             file.seek(SeekFrom::Start(eocd_offset - ZIP64_LOCATOR_LEN as u64))?;
             file.read_exact(&mut locator)?;
             if read_u32_le(&locator[0..4]) == ZIP64_LOCATOR_SIGNATURE {
+                found_zip64_locator = true;
+                let locator_disk = read_u32_le(&locator[4..8]);
                 let zip64_eocd_offset = read_u64_le(&locator[8..16]);
+                let total_disks = read_u32_le(&locator[16..20]);
                 if zip64_eocd_offset
                     .checked_add(ZIP64_EOCD_MIN_LEN as u64)
                     .is_none_or(|end| end > file_len)
@@ -82,10 +89,28 @@ impl ZipSource {
                 }
                 let z64_disk = read_u32_le(&z64[16..20]);
                 let z64_cd_disk = read_u32_le(&z64[20..24]);
-                is_multi_disk = z64_disk != 0 || z64_cd_disk != 0;
+                let z64_disk_entries = read_u64_le(&z64[24..32]);
                 total_entries = read_u64_le(&z64[32..40]);
                 cd_size = read_u64_le(&z64[40..48]);
                 cd_offset = read_u64_le(&z64[48..56]);
+                is_multi_disk = locator_disk != 0
+                    || total_disks > 1
+                    || z64_disk != 0
+                    || z64_cd_disk != 0
+                    || z64_disk_entries != total_entries;
+            }
+        }
+
+        if !found_zip64_locator {
+            if disk_num != 0 || cd_disk != 0 || disk_entries != eocd_total_entries {
+                is_multi_disk = true;
+            } else if eocd_total_entries == ZIP64_U16_SENTINEL
+                || eocd_cd_size == ZIP64_U32_SENTINEL
+                || eocd_cd_offset == ZIP64_U32_SENTINEL
+            {
+                return Err(AdapterError::InvalidArchive(
+                    "ZIP64 sentinel present without ZIP64 EOCD locator".to_owned(),
+                ));
             }
         }
 
@@ -228,6 +253,12 @@ fn find_eocd(file: &mut File, file_len: u64) -> Result<(u64, [u8; EOCD_MIN_LEN])
     ))
 }
 
+struct Zip64HeaderFields {
+    uncompressed_size: u64,
+    compressed_size: u64,
+    local_header_offset: u64,
+}
+
 fn parse_central_directory(
     cd: &[u8],
     expected_entries: u64,
@@ -276,21 +307,12 @@ fn parse_central_directory(
         let raw_bytes = cd[name_start..extra_start].to_vec();
         let extra = &cd[extra_start..comment_start];
 
-        let mut uncompressed_size = u64::from(uncomp32);
-        let mut compressed_size = u64::from(comp32);
-        let mut local_header_offset = u64::from(offset32);
-        let mut unicode_extra_path = None;
-
-        parse_extra_fields(
-            extra,
-            uncomp32 == ZIP64_U32_SENTINEL,
-            comp32 == ZIP64_U32_SENTINEL,
-            offset32 == ZIP64_U32_SENTINEL,
-            &mut uncompressed_size,
-            &mut compressed_size,
-            &mut local_header_offset,
-            &mut unicode_extra_path,
-        )?;
+        let mut fields = Zip64HeaderFields {
+            uncompressed_size: u64::from(uncomp32),
+            compressed_size: u64::from(comp32),
+            local_header_offset: u64::from(offset32),
+        };
+        let unicode_extra_path = parse_extra_fields(extra, &raw_bytes, &mut fields)?;
 
         let compression = match method_raw {
             METHOD_STORE => CompressionMethod::Store,
@@ -299,12 +321,13 @@ fn parse_central_directory(
         };
 
         let host_os = version_made_by >> 8;
+        let is_unix_host = matches!(host_os, HOST_OS_UNIX | HOST_OS_MACOS_DARWIN);
         let unix_file_type = (external_attr >> 16) & 0o170_000;
-        let kind = if host_os == 3 && unix_file_type == 0o120_000 {
-            EntryKind::Symlink { target: None }
+        let kind = if is_unix_host && unix_file_type == 0o120_000 {
+            EntryKind::Symlink
         } else if raw_bytes.ends_with(b"/")
             || (external_attr & 0x10) != 0
-            || (host_os == 3 && unix_file_type == 0o040_000)
+            || (is_unix_host && unix_file_type == 0o040_000)
         {
             EntryKind::Directory
         } else {
@@ -324,9 +347,9 @@ fn parse_central_directory(
             },
             metadata: EntryMetadata { dos_time, dos_date },
             crc32,
-            compressed_size,
-            uncompressed_size,
-            local_header_offset,
+            compressed_size: fields.compressed_size,
+            uncompressed_size: fields.uncompressed_size,
+            local_header_offset: fields.local_header_offset,
         });
 
         pos = next_pos;
@@ -335,17 +358,19 @@ fn parse_central_directory(
     Ok(entries)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_extra_fields(
     extra: &[u8],
-    need_uncomp64: bool,
-    need_comp64: bool,
-    need_offset64: bool,
-    uncompressed_size: &mut u64,
-    compressed_size: &mut u64,
-    local_header_offset: &mut u64,
-    unicode_extra_path: &mut Option<String>,
-) -> Result<(), AdapterError> {
+    raw_name: &[u8],
+    fields: &mut Zip64HeaderFields,
+) -> Result<Option<String>, AdapterError> {
+    let sentinel = u64::from(ZIP64_U32_SENTINEL);
+    let need_uncomp64 = fields.uncompressed_size == sentinel;
+    let need_comp64 = fields.compressed_size == sentinel;
+    let need_offset64 = fields.local_header_offset == sentinel;
+    let needs_zip64 = need_uncomp64 || need_comp64 || need_offset64;
+    let mut found_zip64 = false;
+    let mut unicode_extra_path = None;
+
     let mut cursor = 0usize;
     while cursor + 4 <= extra.len() {
         let header_id = read_u16_le(&extra[cursor..cursor + 2]);
@@ -361,6 +386,7 @@ fn parse_extra_fields(
 
         match header_id {
             EXTRA_ID_ZIP64 => {
+                found_zip64 = true;
                 let mut zpos = 0usize;
                 if need_uncomp64 {
                     if zpos + 8 > data.len() {
@@ -368,7 +394,7 @@ fn parse_extra_fields(
                             "truncated ZIP64 uncompressed size".to_owned(),
                         ));
                     }
-                    *uncompressed_size = read_u64_le(&data[zpos..zpos + 8]);
+                    fields.uncompressed_size = read_u64_le(&data[zpos..zpos + 8]);
                     zpos += 8;
                 }
                 if need_comp64 {
@@ -377,7 +403,7 @@ fn parse_extra_fields(
                             "truncated ZIP64 compressed size".to_owned(),
                         ));
                     }
-                    *compressed_size = read_u64_le(&data[zpos..zpos + 8]);
+                    fields.compressed_size = read_u64_le(&data[zpos..zpos + 8]);
                     zpos += 8;
                 }
                 if need_offset64 {
@@ -386,15 +412,16 @@ fn parse_extra_fields(
                             "truncated ZIP64 local header offset".to_owned(),
                         ));
                     }
-                    *local_header_offset = read_u64_le(&data[zpos..zpos + 8]);
+                    fields.local_header_offset = read_u64_le(&data[zpos..zpos + 8]);
                 }
             }
             EXTRA_ID_UNICODE_PATH => {
                 if data.len() >= 5
-                    && data[0] == 1
+                    && data[0] == UNICODE_PATH_VERSION
+                    && read_u32_le(&data[1..5]) == crc32fast::hash(raw_name)
                     && let Ok(text) = std::str::from_utf8(&data[5..])
                 {
-                    *unicode_extra_path = Some(text.to_owned());
+                    unicode_extra_path = Some(text.to_owned());
                 }
             }
             _ => {}
@@ -403,7 +430,13 @@ fn parse_extra_fields(
         cursor = data_end;
     }
 
-    Ok(())
+    if needs_zip64 && !found_zip64 {
+        return Err(AdapterError::InvalidArchive(
+            "CDH contains ZIP64 sentinel without 0x0001 ZIP64 extra field".to_owned(),
+        ));
+    }
+
+    Ok(unicode_extra_path)
 }
 
 struct Crc32VerifyReader<R> {

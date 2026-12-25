@@ -72,6 +72,10 @@ pub trait ArchiveSource {
     fn open_entry(&self, source_index: usize) -> Result<Box<dyn Read + '_>, AdapterError>;
 
     fn entry_metadata(&self, source_index: usize) -> Option<EntryMetadata>;
+
+    fn validate_plan(&self, _plan: &ArchivePlan) -> Result<(), AdapterError> {
+        Ok(())
+    }
 }
 
 pub trait ArchiveWriter {

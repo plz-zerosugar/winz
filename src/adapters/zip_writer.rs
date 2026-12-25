@@ -61,7 +61,7 @@ impl ArchiveWriter for WinZipWriter {
         plan: &ArchivePlan,
         source: &dyn ArchiveSource,
     ) -> Result<(), AdapterError> {
-        if !self.force && self.output.exists() {
+        if !self.force && self.output.symlink_metadata().is_ok() {
             return Err(AdapterError::OutputExists(self.output.clone()));
         }
 
@@ -98,8 +98,8 @@ struct CentralDirRecord {
     method: u16,
     metadata: EntryMetadata,
     crc32: u32,
-    compressed_size: u64,
-    uncompressed_size: u64,
+    compressed_size: u32,
+    uncompressed_size: u32,
     local_header_offset: u64,
     external_attr: u32,
 }
@@ -153,17 +153,17 @@ fn write_single_entry<W: Write + Seek>(
     source: &dyn ArchiveSource,
     level: u8,
 ) -> Result<CentralDirRecord, AdapterError> {
-    let is_dir = matches!(entry.kind, EntryKind::Directory);
+    let is_dir = entry.kind == EntryKind::Directory;
     let mut name_bytes = entry.encoded.bytes.clone();
     if is_dir && !name_bytes.ends_with(b"/") {
         name_bytes.push(b'/');
     }
-    let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
-        AdapterError::InvalidArchive(format!(
+    if u16::try_from(name_bytes.len()).is_err() {
+        return Err(AdapterError::InvalidArchive(format!(
             "encoded filename exceeds ZIP 65535-byte limit: '{}'",
             entry.path
-        ))
-    })?;
+        )));
+    }
 
     let gpbf = if entry.encoded.set_utf8_flag {
         GPBF_UTF8
@@ -176,18 +176,7 @@ fn write_single_entry<W: Write + Seek>(
     let local_header_offset = writer.stream_position()?;
 
     if is_dir {
-        write_lfh(
-            writer,
-            VERSION_NEEDED_20,
-            gpbf,
-            METHOD_STORE,
-            metadata,
-            0,
-            0,
-            0,
-            name_len,
-            &name_bytes,
-        )?;
+        write_lfh(writer, gpbf, METHOD_STORE, metadata, &name_bytes)?;
         return Ok(CentralDirRecord {
             name_bytes,
             gpbf,
@@ -203,21 +192,10 @@ fn write_single_entry<W: Write + Seek>(
 
     let mut reader = source.open_entry(entry.source_index)?;
     let mut buf = [0u8; STREAM_BUF_SIZE];
-    let first_n = read_first_chunk(&mut reader, &mut buf)?;
+    let first_n = read_chunk(&mut *reader, &mut buf)?;
 
     if first_n == 0 {
-        write_lfh(
-            writer,
-            VERSION_NEEDED_20,
-            gpbf,
-            METHOD_STORE,
-            metadata,
-            0,
-            0,
-            0,
-            name_len,
-            &name_bytes,
-        )?;
+        write_lfh(writer, gpbf, METHOD_STORE, metadata, &name_bytes)?;
         return Ok(CentralDirRecord {
             name_bytes,
             gpbf,
@@ -237,58 +215,20 @@ fn write_single_entry<W: Write + Seek>(
         METHOD_DEFLATE
     };
 
-    write_lfh(
-        writer,
-        VERSION_NEEDED_20,
-        gpbf,
-        method,
-        metadata,
-        0,
-        0,
-        0,
-        name_len,
-        &name_bytes,
-    )?;
+    write_lfh(writer, gpbf, method, metadata, &name_bytes)?;
 
     let data_start = writer.stream_position()?;
-    let mut hasher = Hasher::new();
-    let mut uncompressed_size = 0u64;
-
-    if method == METHOD_STORE {
-        writer.write_all(&buf[..first_n])?;
-        hasher.update(&buf[..first_n]);
-        uncompressed_size += first_n as u64;
-
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
-            uncompressed_size += n as u64;
-        }
+    let (crc32, uncompressed_size) = if method == METHOD_STORE {
+        stream_and_hash(&mut *reader, writer, &mut buf, first_n)?
     } else {
         let mut encoder = DeflateEncoder::new(&mut *writer, Compression::new(u32::from(level)));
-        encoder.write_all(&buf[..first_n])?;
-        hasher.update(&buf[..first_n]);
-        uncompressed_size += first_n as u64;
-
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            encoder.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
-            uncompressed_size += n as u64;
-        }
+        let result = stream_and_hash(&mut *reader, &mut encoder, &mut buf, first_n)?;
         encoder.finish()?;
-    }
+        result
+    };
 
     let data_end = writer.stream_position()?;
     let compressed_size = data_end - data_start;
-    let crc32 = hasher.finalize();
 
     if compressed_size >= u64::from(ZIP64_U32_SENTINEL)
         || uncompressed_size >= u64::from(ZIP64_U32_SENTINEL)
@@ -302,10 +242,13 @@ fn write_single_entry<W: Write + Seek>(
         )));
     }
 
+    let compressed_u32 = compressed_size as u32;
+    let uncompressed_u32 = uncompressed_size as u32;
+
     writer.seek(SeekFrom::Start(local_header_offset + 14))?;
     writer.write_all(&crc32.to_le_bytes())?;
-    writer.write_all(&(compressed_size as u32).to_le_bytes())?;
-    writer.write_all(&(uncompressed_size as u32).to_le_bytes())?;
+    writer.write_all(&compressed_u32.to_le_bytes())?;
+    writer.write_all(&uncompressed_u32.to_le_bytes())?;
     writer.seek(SeekFrom::Start(data_end))?;
 
     Ok(CentralDirRecord {
@@ -314,14 +257,38 @@ fn write_single_entry<W: Write + Seek>(
         method,
         metadata,
         crc32,
-        compressed_size,
-        uncompressed_size,
+        compressed_size: compressed_u32,
+        uncompressed_size: uncompressed_u32,
         local_header_offset,
         external_attr: EXT_ATTR_FILE,
     })
 }
 
-fn read_first_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+fn stream_and_hash<W: Write>(
+    reader: &mut dyn Read,
+    sink: &mut W,
+    buf: &mut [u8],
+    first_n: usize,
+) -> io::Result<(u32, u64)> {
+    let mut hasher = Hasher::new();
+    sink.write_all(&buf[..first_n])?;
+    hasher.update(&buf[..first_n]);
+    let mut uncompressed_size = first_n as u64;
+
+    loop {
+        let n = read_chunk(reader, buf)?;
+        if n == 0 {
+            break;
+        }
+        sink.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        uncompressed_size += n as u64;
+    }
+
+    Ok((hasher.finalize(), uncompressed_size))
+}
+
+fn read_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         match reader.read(buf) {
             Ok(n) => return Ok(n),
@@ -331,30 +298,24 @@ fn read_first_chunk(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_lfh<W: Write>(
     writer: &mut W,
-    version_needed: u16,
     gpbf: u16,
     method: u16,
     metadata: EntryMetadata,
-    crc32: u32,
-    compressed_size: u32,
-    uncompressed_size: u32,
-    name_len: u16,
     name_bytes: &[u8],
 ) -> io::Result<()> {
     writer.write_all(&LFH_SIGNATURE.to_le_bytes())?;
-    writer.write_all(&version_needed.to_le_bytes())?;
+    writer.write_all(&VERSION_NEEDED_20.to_le_bytes())?;
     writer.write_all(&gpbf.to_le_bytes())?;
     writer.write_all(&method.to_le_bytes())?;
     writer.write_all(&metadata.dos_time.to_le_bytes())?;
     writer.write_all(&metadata.dos_date.to_le_bytes())?;
-    writer.write_all(&crc32.to_le_bytes())?;
-    writer.write_all(&compressed_size.to_le_bytes())?;
-    writer.write_all(&uncompressed_size.to_le_bytes())?;
-    writer.write_all(&name_len.to_le_bytes())?;
-    writer.write_all(&0u16.to_le_bytes())?; // extra field length = 0
+    writer.write_all(&0u32.to_le_bytes())?;
+    writer.write_all(&0u32.to_le_bytes())?;
+    writer.write_all(&0u32.to_le_bytes())?;
+    writer.write_all(&(name_bytes.len() as u16).to_le_bytes())?;
+    writer.write_all(&0u16.to_le_bytes())?;
     writer.write_all(name_bytes)?;
     Ok(())
 }
@@ -366,48 +327,23 @@ fn write_central_directory_and_eocd<W: Write + Seek>(
     let cd_offset = writer.stream_position()?;
 
     for rec in records {
-        let need_uncomp64 = rec.uncompressed_size >= u64::from(ZIP64_U32_SENTINEL);
-        let need_comp64 = rec.compressed_size >= u64::from(ZIP64_U32_SENTINEL);
         let need_offset64 = rec.local_header_offset >= u64::from(ZIP64_U32_SENTINEL);
-        let needs_zip64 = need_uncomp64 || need_comp64 || need_offset64;
-
         let mut zip64_extra = Vec::new();
-        if needs_zip64 {
-            let mut payload = Vec::new();
-            if need_uncomp64 {
-                payload.extend_from_slice(&rec.uncompressed_size.to_le_bytes());
-            }
-            if need_comp64 {
-                payload.extend_from_slice(&rec.compressed_size.to_le_bytes());
-            }
-            if need_offset64 {
-                payload.extend_from_slice(&rec.local_header_offset.to_le_bytes());
-            }
+        if need_offset64 {
             zip64_extra.extend_from_slice(&EXTRA_ID_ZIP64.to_le_bytes());
-            zip64_extra.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-            zip64_extra.extend_from_slice(&payload);
+            zip64_extra.extend_from_slice(&8u16.to_le_bytes());
+            zip64_extra.extend_from_slice(&rec.local_header_offset.to_le_bytes());
         }
 
-        let version_made_by = if needs_zip64 {
+        let version_made_by = if need_offset64 {
             VERSION_MADE_BY_UNIX_45
         } else {
             VERSION_MADE_BY_UNIX_20
         };
-        let version_needed = if needs_zip64 {
+        let version_needed = if need_offset64 {
             VERSION_NEEDED_45
         } else {
             VERSION_NEEDED_20
-        };
-
-        let comp32 = if need_comp64 {
-            ZIP64_U32_SENTINEL
-        } else {
-            rec.compressed_size as u32
-        };
-        let uncomp32 = if need_uncomp64 {
-            ZIP64_U32_SENTINEL
-        } else {
-            rec.uncompressed_size as u32
         };
         let offset32 = if need_offset64 {
             ZIP64_U32_SENTINEL
@@ -423,13 +359,13 @@ fn write_central_directory_and_eocd<W: Write + Seek>(
         writer.write_all(&rec.metadata.dos_time.to_le_bytes())?;
         writer.write_all(&rec.metadata.dos_date.to_le_bytes())?;
         writer.write_all(&rec.crc32.to_le_bytes())?;
-        writer.write_all(&comp32.to_le_bytes())?;
-        writer.write_all(&uncomp32.to_le_bytes())?;
+        writer.write_all(&rec.compressed_size.to_le_bytes())?;
+        writer.write_all(&rec.uncompressed_size.to_le_bytes())?;
         writer.write_all(&(rec.name_bytes.len() as u16).to_le_bytes())?;
         writer.write_all(&(zip64_extra.len() as u16).to_le_bytes())?;
-        writer.write_all(&0u16.to_le_bytes())?; // comment len
-        writer.write_all(&0u16.to_le_bytes())?; // disk start
-        writer.write_all(&0u16.to_le_bytes())?; // internal attr
+        writer.write_all(&0u16.to_le_bytes())?;
+        writer.write_all(&0u16.to_le_bytes())?;
+        writer.write_all(&0u16.to_le_bytes())?;
         writer.write_all(&rec.external_attr.to_le_bytes())?;
         writer.write_all(&offset32.to_le_bytes())?;
         writer.write_all(&rec.name_bytes)?;
@@ -450,8 +386,8 @@ fn write_central_directory_and_eocd<W: Write + Seek>(
         writer.write_all(&44u64.to_le_bytes())?;
         writer.write_all(&VERSION_MADE_BY_UNIX_45.to_le_bytes())?;
         writer.write_all(&VERSION_NEEDED_45.to_le_bytes())?;
-        writer.write_all(&0u32.to_le_bytes())?; // disk num
-        writer.write_all(&0u32.to_le_bytes())?; // cd disk
+        writer.write_all(&0u32.to_le_bytes())?;
+        writer.write_all(&0u32.to_le_bytes())?;
         writer.write_all(&entry_count.to_le_bytes())?;
         writer.write_all(&entry_count.to_le_bytes())?;
         writer.write_all(&cd_size.to_le_bytes())?;
@@ -468,12 +404,12 @@ fn write_central_directory_and_eocd<W: Write + Seek>(
     let eocd_cd_offset = cd_offset.min(u64::from(ZIP64_U32_SENTINEL)) as u32;
 
     writer.write_all(&EOCD_SIGNATURE.to_le_bytes())?;
-    writer.write_all(&0u16.to_le_bytes())?; // disk num
-    writer.write_all(&0u16.to_le_bytes())?; // cd disk
+    writer.write_all(&0u16.to_le_bytes())?;
+    writer.write_all(&0u16.to_le_bytes())?;
     writer.write_all(&eocd_entries.to_le_bytes())?;
     writer.write_all(&eocd_entries.to_le_bytes())?;
     writer.write_all(&eocd_cd_size.to_le_bytes())?;
     writer.write_all(&eocd_cd_offset.to_le_bytes())?;
-    writer.write_all(&0u16.to_le_bytes())?; // comment len
+    writer.write_all(&0u16.to_le_bytes())?;
     Ok(())
 }

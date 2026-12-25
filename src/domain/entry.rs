@@ -16,11 +16,11 @@ pub enum RawPath {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
     Directory,
-    Symlink { target: Option<String> },
+    Symlink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
